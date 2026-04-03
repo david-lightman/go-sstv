@@ -22,7 +22,9 @@ import (
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+	"github.com/david-lightman/go-sstv/internal/audio"
 	"github.com/david-lightman/go-sstv/internal/config"
+	"github.com/david-lightman/go-sstv/internal/modem"
 	"github.com/david-lightman/go-sstv/internal/rendering"
 	"github.com/david-lightman/go-sstv/internal/workflow"
 )
@@ -155,7 +157,7 @@ func NewAppUI(controller *workflow.Controller) *AppUI {
 		appTheme:           "OS",
 		showTxNotif:        true,
 		showSystemLog:      true,
-		abortTx:            make(chan bool),
+		abortTx:            make(chan bool, 1),
 	}
 
 	ui.queueList = widget.NewList(
@@ -668,13 +670,29 @@ func (a *AppUI) showSettingsDialog() {
 func (a *AppUI) toggleTransmitState() {
 	if a.isTransmitting {
 		log.Println("TX Abort Requested!")
-		a.abortTx <- true
+		// Send non-blocking abort signal
+		select {
+		case a.abortTx <- true:
+		default:
+		}
 		return
+	}
+
+	if a.txFinalImage == nil {
+		log.Println("No image to transmit!")
+		return
+	}
+
+	select {
+	case <-a.abortTx:
+	default:
 	}
 
 	a.isTransmitting = true
 	a.transmitBtn.SetText("ABORT TRANSMISSION")
 	a.transmitBtn.Importance = widget.DangerImportance
+	a.transmitBtn.Refresh() // Explicit refresh here too
+
 	a.remoteStationEntry.Disable()
 	a.messageEditor.Disable()
 
@@ -689,32 +707,65 @@ func (a *AppUI) toggleTransmitState() {
 		a.signalReportEntry.SetOptions(a.controller.GetReportOptions())
 	}
 
+	// Run DSP and Audio in background
 	go func() {
-		select {
-		case <-time.After(10 * time.Second):
-			a.controller.AddToQueue("Sent to " + target)
-			if a.showTxNotif {
-				a.app.SendNotification(fyne.NewNotification("Transmission Complete", "Sent message to "+target))
-			}
-		case <-a.abortTx:
+		defer func() {
+			a.resetUIState()
+			a.loadBackground(a.currentBgID)
+			a.queueList.Refresh()
+		}()
+
+		log.Println("Encoding Martin 1 audio...")
+		m1 := modem.NewMartin1()
+
+		// Encode image to PCM stream
+		pcmStream, err := m1.Encode(a.txFinalImage)
+		if err != nil {
+			log.Printf("Failed to encode image: %v", err)
+			return
+		}
+
+		log.Println("Initializing audio player...")
+		player, err := audio.NewPlayer()
+		if err != nil {
+			log.Printf("Failed to init audio: %v", err)
+			return
+		}
+
+		log.Println("Starting transmission playback...")
+
+		// This will block until finished or a.abortTx is triggered
+		err = player.Play(pcmStream, a.abortTx)
+
+		if err != nil && err.Error() == "playback aborted by user" {
 			a.controller.AddToQueue("ABORTED to " + target)
 			if a.showTxNotif {
 				a.app.SendNotification(fyne.NewNotification("Transmission Aborted", "Stopped sending to "+target))
 			}
+		} else if err != nil {
+			log.Printf("Audio playback error: %v", err)
+		} else {
+			a.controller.AddToQueue("Sent to " + target)
+			if a.showTxNotif {
+				a.app.SendNotification(fyne.NewNotification("Transmission Complete", "Sent message to "+target))
+			}
 		}
-		a.app.Lifecycle().SetOnEnteredForeground(func() {})
-		a.resetUIState()
-		a.loadBackground(a.currentBgID)
-		a.queueList.Refresh()
 	}()
 }
 
 func (a *AppUI) resetUIState() {
 	a.isTransmitting = false
+
+	// 1. Update button and explicitly queue a thread-safe refresh
 	a.transmitBtn.SetText("TRANSMIT")
 	a.transmitBtn.Importance = widget.HighImportance
+	a.transmitBtn.Refresh() // CRITICAL: Required when mutating Importance directly
+
+	// 2. Re-enable inputs
 	a.remoteStationEntry.Enable()
 	a.messageEditor.Enable()
+
+	// 3. Update the image canvas
 	a.updatePreview()
 }
 
