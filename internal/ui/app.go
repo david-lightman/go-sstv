@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -26,7 +27,6 @@ import (
 	"github.com/david-lightman/go-sstv/internal/workflow"
 )
 
-// --- HELPERS FOR COLOR CONVERSION ---
 func colorToHex(c color.Color) string {
 	r, g, b, a := c.RGBA()
 	return fmt.Sprintf("#%02X%02X%02X%02X", uint8(r>>8), uint8(g>>8), uint8(b>>8), uint8(a>>8))
@@ -47,7 +47,6 @@ func hexToColor(h string) color.Color {
 	return color.RGBA{R: uint8(val >> 24), G: uint8((val >> 16) & 0xFF), B: uint8((val >> 8) & 0xFF), A: uint8(val & 0xFF)}
 }
 
-// --- CUSTOM WIDGETS ---
 type clickableGalleryItem struct {
 	widget.BaseWidget
 	img           *canvas.Image
@@ -94,17 +93,13 @@ func (c *clickableDisplay) TappedSecondary(pe *fyne.PointEvent) {
 	}
 }
 
-// --- MAIN APP UI ---
 type AppUI struct {
 	controller *workflow.Controller
 	app        fyne.App
 	mainWindow fyne.Window
 
-	txBgImage        *canvas.Image
-	txFloatContainer *fyne.Container
-	txFloatBgRect    *canvas.Rectangle
-	txPreviewStack   *fyne.Container
-	txFinalImage     image.Image
+	txBgImage    *canvas.Image
+	txFinalImage image.Image
 
 	isTransmitting bool
 	abortTx        chan bool
@@ -147,9 +142,7 @@ func NewAppUI(controller *workflow.Controller) *AppUI {
 		controller:         controller,
 		app:                a,
 		mainWindow:         w,
-		txBgImage:          bgImage,
-		txFloatContainer:   container.NewVBox(),
-		txFloatBgRect:      canvas.NewRectangle(color.RGBA{0, 0, 0, 150}),
+		txBgImage:          bgImage, // Pure WYSIWYG. No floating text containers.
 		remoteStationEntry: widget.NewEntry(),
 		messageEditor:      widget.NewMultiLineEntry(),
 		galleryWrap:        container.NewHBox(),
@@ -164,8 +157,6 @@ func NewAppUI(controller *workflow.Controller) *AppUI {
 		showSystemLog:      true,
 		abortTx:            make(chan bool),
 	}
-
-	ui.txPreviewStack = container.NewStack(ui.txFloatBgRect, container.NewPadded(ui.txFloatContainer))
 
 	ui.queueList = widget.NewList(
 		func() int { return len(ui.controller.GetQueue()) },
@@ -189,31 +180,8 @@ func (a *AppUI) applyTheme(themeName string) {
 	}
 }
 
+// WYSIWYG Magic: Render the exact final image in real-time
 func (a *AppUI) updatePreview() {
-	if a.isTransmitting {
-		return
-	}
-
-	parsedText := a.controller.ParseTemplate(a.messageEditor.Text)
-	a.txFloatContainer.RemoveAll()
-
-	for _, line := range strings.Split(parsedText, "\n") {
-		t := canvas.NewText(line, a.textColor)
-		t.Alignment = fyne.TextAlignCenter
-		t.TextSize = float32(a.textSize)
-		a.txFloatContainer.Add(container.NewCenter(t))
-	}
-
-	if a.textBgBox && len(strings.TrimSpace(parsedText)) > 0 {
-		a.txFloatBgRect.Show()
-	} else {
-		a.txFloatBgRect.Hide()
-	}
-
-	a.txPreviewStack.Refresh()
-}
-
-func (a *AppUI) loadBackground(id string) {
 	if a.isTransmitting {
 		return
 	}
@@ -223,22 +191,33 @@ func (a *AppUI) loadBackground(id string) {
 		h = 240
 	}
 
-	bg, err := a.controller.GetFormattedBackground(id, w, h)
+	opts := rendering.RenderOptions{
+		FontPath:          "LiberationSans-Regular.ttf",
+		FontSize:          a.textSize,
+		DPI:               72,
+		Color:             a.textColor,
+		DrawBackgroundBox: a.textBgBox,
+		Position:          a.textPosition,
+	}
+
+	finalImg, err := a.controller.GenerateFinalImage(a.currentBgID, a.messageEditor.Text, w, h, opts)
 	if err == nil {
-		a.txBgImage.Image = bg
+		a.txFinalImage = finalImg
+		a.txBgImage.Image = finalImg
 		a.txBgImage.Refresh()
-		a.currentBgID = id
 	}
 }
 
-// --- DISPLAY COMPONENTS ---
-func (a *AppUI) buildTxDisplay() fyne.CanvasObject {
-	stack := container.NewStack(
-		canvas.NewRectangle(color.Black),
-		a.txBgImage,
-		container.NewCenter(a.txPreviewStack),
-	)
+func (a *AppUI) loadBackground(id string) {
+	if a.isTransmitting {
+		return
+	}
+	a.currentBgID = id
+	a.updatePreview()
+}
 
+func (a *AppUI) buildTxDisplay() fyne.CanvasObject {
+	stack := container.NewStack(canvas.NewRectangle(color.Black), a.txBgImage)
 	clickable := newClickableDisplay(stack, func(pe *fyne.PointEvent) {
 		menu := fyne.NewMenu("",
 			fyne.NewMenuItem("Clear Background", func() { a.loadBackground("background_dark") }),
@@ -334,6 +313,42 @@ func (a *AppUI) saveImageToConfig(id, path string) {
 	conf.Save()
 }
 
+func (a *AppUI) importImageToGallery(srcPath string) error {
+	home, _ := os.UserHomeDir()
+	galleryDir := filepath.Join(home, ".gosstv", "gallery")
+	os.MkdirAll(galleryDir, 0755)
+
+	filename := fmt.Sprintf("%d_%s", time.Now().Unix(), filepath.Base(srcPath))
+	destPath := filepath.Join(galleryDir, filename)
+
+	srcFile, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer srcFile.Close()
+
+	destFile, err := os.Create(destPath)
+	if err != nil {
+		return err
+	}
+	defer destFile.Close()
+
+	if _, err := io.Copy(destFile, srcFile); err != nil {
+		return err
+	}
+
+	id := filename
+	if err := a.controller.LoadAndAddImage(destPath, id); err != nil {
+		os.Remove(destPath)
+		return err
+	}
+
+	a.addGalleryItem(id, destPath)
+	a.saveImageToConfig(id, destPath)
+	a.galleryWrap.Refresh()
+	return nil
+}
+
 func (a *AppUI) createBlankImage(c color.Color, name string) {
 	bounds := image.Rect(0, 0, 320, 256)
 	img := image.NewRGBA(bounds)
@@ -386,15 +401,11 @@ func (a *AppUI) showLoadImageDialog() {
 			return
 		}
 		path := reader.URI().Path()
-		id := reader.URI().Name()
 		reader.Close()
-		if err := a.controller.LoadAndAddImage(path, id); err != nil {
+
+		if err := a.importImageToGallery(path); err != nil {
 			dialog.ShowError(err, a.mainWindow)
-			return
 		}
-		a.addGalleryItem(id, path)
-		a.saveImageToConfig(id, path)
-		a.galleryWrap.Refresh()
 	}, a.mainWindow)
 	fd.Show()
 }
@@ -416,12 +427,18 @@ func (a *AppUI) buildGallery() fyne.CanvasObject {
 }
 
 // --- HOTKEYS ---
+// --- HOTKEYS ---
 func (a *AppUI) setupShortcuts() {
 	ctrlEnter := &desktop.CustomShortcut{KeyName: fyne.KeyReturn, Modifier: fyne.KeyModifierShortcutDefault}
-	a.mainWindow.Canvas().AddShortcut(ctrlEnter, func(shortcut fyne.Shortcut) { a.toggleTransmitState() })
+	a.mainWindow.Canvas().AddShortcut(ctrlEnter, func(shortcut fyne.Shortcut) {
+		a.mainWindow.Canvas().Focus(nil)
+		a.toggleTransmitState()
+	})
 
 	ctrlP := &desktop.CustomShortcut{KeyName: fyne.KeyP, Modifier: fyne.KeyModifierShortcutDefault}
 	a.mainWindow.Canvas().AddShortcut(ctrlP, func(shortcut fyne.Shortcut) {
+		a.mainWindow.Canvas().Focus(nil)
+
 		positions := []string{"Top Left", "Top Center", "Top Right", "Middle Left", "Center", "Middle Right", "Bottom Left", "Bottom Center", "Bottom Right"}
 		currIdx := -1
 		for i, p := range positions {
@@ -441,11 +458,27 @@ func (a *AppUI) setupShortcuts() {
 
 	ctrlB := &desktop.CustomShortcut{KeyName: fyne.KeyB, Modifier: fyne.KeyModifierShortcutDefault}
 	a.mainWindow.Canvas().AddShortcut(ctrlB, func(shortcut fyne.Shortcut) {
+		a.mainWindow.Canvas().Focus(nil)
 		a.textBgBox = !a.textBgBox
 		a.updatePreview()
 	})
 
+	// NEW: Cmd/Ctrl + Backspace -> Clear Background
+	ctrlBackspace := &desktop.CustomShortcut{KeyName: fyne.KeyBackspace, Modifier: fyne.KeyModifierShortcutDefault}
+	a.mainWindow.Canvas().AddShortcut(ctrlBackspace, func(shortcut fyne.Shortcut) {
+		a.mainWindow.Canvas().Focus(nil)
+		a.loadBackground("background_dark")
+	})
+
+	// NEW: Cmd/Ctrl + D -> Clear Background (Alternative for "Default")
+	ctrlD := &desktop.CustomShortcut{KeyName: fyne.KeyD, Modifier: fyne.KeyModifierShortcutDefault}
+	a.mainWindow.Canvas().AddShortcut(ctrlD, func(shortcut fyne.Shortcut) {
+		a.mainWindow.Canvas().Focus(nil)
+		a.loadBackground("background_dark")
+	})
+
 	changeSize := func(delta float64) {
+		a.mainWindow.Canvas().Focus(nil)
 		a.textSize += delta
 		if a.textSize < 8 {
 			a.textSize = 8
@@ -471,7 +504,6 @@ func (a *AppUI) setupShortcuts() {
 	ctrlR := &desktop.CustomShortcut{KeyName: fyne.KeyR, Modifier: fyne.KeyModifierShortcutDefault}
 	a.mainWindow.Canvas().AddShortcut(ctrlR, func(shortcut fyne.Shortcut) { a.mainWindow.Canvas().Focus(a.remoteStationEntry) })
 
-	// CHANGED: Cmd/Ctrl+E to avoid macOS Minimize collision
 	ctrlE := &desktop.CustomShortcut{KeyName: fyne.KeyE, Modifier: fyne.KeyModifierShortcutDefault}
 	a.mainWindow.Canvas().AddShortcut(ctrlE, func(shortcut fyne.Shortcut) { a.mainWindow.Canvas().Focus(a.messageEditor) })
 }
@@ -646,50 +678,15 @@ func (a *AppUI) toggleTransmitState() {
 	a.remoteStationEntry.Disable()
 	a.messageEditor.Disable()
 
-	w, h := 320, 256
-	if a.modeSelect.Selected == "Robot 36 (320x240)" {
-		h = 240
-	}
-
-	opts := rendering.RenderOptions{
-		FontPath: "LiberationSans-Regular.ttf", FontSize: a.textSize, DPI: 72,
-		Color: a.textColor, DrawBackgroundBox: a.textBgBox, Position: a.textPosition,
-	}
-
-	finalImg, err := a.controller.GenerateFinalImage(a.currentBgID, a.messageEditor.Text, w, h, opts)
-	if err != nil {
-		log.Printf("TX Error: %v", err)
-		a.resetUIState()
-		return
-	}
-
-	a.txFinalImage = finalImg
-	a.txFloatContainer.Hide()
-	a.txFloatBgRect.Hide()
-	a.txBgImage.Image = finalImg
-	a.txBgImage.Refresh()
-
 	target := a.remoteStationEntry.Text
 	if target == "" {
 		target = "Unknown"
 	}
 
-	// NEW: Automatically save any custom Report Text to config.json when transmitting
 	rptText := a.signalReportEntry.Text
 	if rptText != "" {
-		conf, _ := config.Load()
-		found := false
-		for _, o := range conf.ReportOptions {
-			if o == rptText {
-				found = true
-				break
-			}
-		}
-		if !found {
-			conf.ReportOptions = append(conf.ReportOptions, rptText)
-			conf.Save()
-			a.signalReportEntry.SetOptions(conf.ReportOptions)
-		}
+		a.controller.SaveReportOption(rptText)
+		a.signalReportEntry.SetOptions(a.controller.GetReportOptions())
 	}
 
 	go func() {
@@ -707,7 +704,6 @@ func (a *AppUI) toggleTransmitState() {
 		}
 		a.app.Lifecycle().SetOnEnteredForeground(func() {})
 		a.resetUIState()
-		a.txPreviewStack.Show()
 		a.loadBackground(a.currentBgID)
 		a.queueList.Refresh()
 	}()
@@ -738,10 +734,8 @@ func (a *AppUI) buildControlPanel() fyne.CanvasObject {
 	a.remoteStationEntry.SetPlaceHolder("Remote Station ($RSTATION)")
 	a.remoteStationEntry.OnChanged = func(val string) { a.controller.SetVariable("RSTATION", val); a.updatePreview() }
 
-	// LOAD CUSTOM REPORT OPTIONS
-	conf, _ := config.Load()
-	a.signalReportEntry = widget.NewSelectEntry(conf.ReportOptions)
-	a.signalReportEntry.SetPlaceHolder("Report Text ($RPT)") // Left blank to show placeholder
+	a.signalReportEntry = widget.NewSelectEntry(a.controller.GetReportOptions())
+	a.signalReportEntry.SetPlaceHolder("Report Text ($RPT)")
 	a.signalReportEntry.OnChanged = func(val string) { a.controller.SetVariable("RPT", val); a.updatePreview() }
 
 	qsoCard := widget.NewCard("QSO Data", "Current Contact", container.NewVBox(a.remoteStationEntry, a.signalReportEntry))
@@ -834,13 +828,10 @@ func (a *AppUI) Start() {
 	a.mainWindow.SetOnDropped(func(pos fyne.Position, uris []fyne.URI) {
 		for _, uri := range uris {
 			path := uri.Path()
-			id := uri.Name()
-			if err := a.controller.LoadAndAddImage(path, id); err == nil {
-				a.addGalleryItem(id, path)
-				a.saveImageToConfig(id, path)
+			if err := a.importImageToGallery(path); err != nil {
+				log.Printf("Error importing image: %v", err)
 			}
 		}
-		a.galleryWrap.Refresh()
 	})
 
 	a.logPanel = widget.NewCard("System Log", "Session History", container.NewVScroll(a.queueList))

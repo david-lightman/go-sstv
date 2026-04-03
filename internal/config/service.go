@@ -7,18 +7,17 @@ import (
 )
 
 type UserConfig struct {
-	Callsign string `json:"callsign"`
-	Location string `json:"location"`
-	Grid     string `json:"grid"`
-	Name     string `json:"name"`
-	Message  string `json:"message"`
-	Power    string `json:"power"`
-	Rig      string `json:"rig"`
-	Antenna  string `json:"antenna"`
-	Weather  string `json:"weather"`
-	Website  string `json:"website"`
-	Email    string `json:"email"`
-
+	Callsign      string            `json:"callsign"`
+	Location      string            `json:"location"`
+	Grid          string            `json:"grid"`
+	Name          string            `json:"name"`
+	Message       string            `json:"message"`
+	Power         string            `json:"power"`
+	Rig           string            `json:"rig"`
+	Antenna       string            `json:"antenna"`
+	Weather       string            `json:"weather"`
+	Website       string            `json:"website"`
+	Email         string            `json:"email"`
 	Theme         string            `json:"theme"`
 	ShowTxNotif   bool              `json:"show_tx_notif"`
 	TextPosition  string            `json:"text_position"`
@@ -26,7 +25,6 @@ type UserConfig struct {
 	TextColor     string            `json:"text_color"`
 	ShowSystemLog bool              `json:"show_system_log"`
 	GalleryImages map[string]string `json:"gallery_images"`
-	ReportOptions []string          `json:"report_options"` // NEW: Custom reports
 }
 
 func getPath() string {
@@ -51,7 +49,6 @@ func Load() (*UserConfig, error) {
 		json.Unmarshal(data, &conf)
 	}
 
-	// Populate defaults if empty
 	if conf.Theme == "" {
 		conf.Theme = "OS"
 	}
@@ -66,11 +63,6 @@ func Load() (*UserConfig, error) {
 	}
 	if conf.GalleryImages == nil {
 		conf.GalleryImages = make(map[string]string)
-	}
-
-	// Default Signal Reports if empty
-	if len(conf.ReportOptions) == 0 {
-		conf.ReportOptions = []string{"P1", "P2", "P3", "P4", "P5", "599", "Loud & Clear"}
 	}
 
 	return &conf, err
