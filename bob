@@ -2,7 +2,6 @@
 package main
 
 import (
-	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
@@ -10,22 +9,44 @@ import (
 	"log"
 	"os"
 
+	"github.com/david-lightman/go-sstv/internal/config"
 	imageservice "github.com/david-lightman/go-sstv/internal/image"
 	messageservice "github.com/david-lightman/go-sstv/internal/message"
 	"github.com/david-lightman/go-sstv/internal/rendering"
+	"github.com/david-lightman/go-sstv/internal/ui"
 	"github.com/david-lightman/go-sstv/internal/workflow"
 )
 
 func main() {
-	// We run our two test functions to ensure everything still works.
-	runRenderingEngineTest()
-	fmt.Println("\n------------------------------------------\n")
-	runImageServiceTest()
-	fmt.Println("\n------------------------------------------\n")
-	runMessageServiceTest()
+	log.Println("Application starting...")
 
-	fmt.Println("\n------------------------------------------\n")
-	runWorkflowControllerTest()
+	// 1. Load User Config (will create defaults if config.json is missing)
+	userConf, _ := config.Load("config.json")
+	log.Printf("Loaded Config for Callsign: %s", userConf.Callsign)
+
+	imgSvc := imageservice.NewService()
+	msgSvc := messageservice.NewService()
+	renderer := rendering.NewEngine()
+
+	// 2. Pre-populate test data
+	baseImg := image.NewRGBA(image.Rect(0, 0, 320, 256))
+	draw.Draw(baseImg, baseImg.Bounds(), &image.Uniform{color.RGBA{20, 40, 60, 255}}, image.Point{}, draw.Src)
+	imgSvc.Add("background_dark", baseImg)
+
+	msgSvc.AddTemplate("cq_call", "$RSTATION de $STATION\n$RPT from $LOCATION")
+
+	// 3. Initialize Controller & Setup Variables
+	controller := workflow.NewController(imgSvc, msgSvc, renderer)
+
+	// Load our permanent config into the controller's registry
+	controller.SetVariable("STATION", userConf.Callsign)
+	controller.SetVariable("LOCATION", userConf.Location)
+	controller.SetVariable("GRID", userConf.Grid)
+	controller.SetVariable("RPT", "P5") // Set initial default for dropdown
+
+	// 4. Start UI
+	appUI := ui.NewAppUI(controller)
+	appUI.Start()
 }
 
 // runWorkflowControllerTest initializes all services and tests the controller.
@@ -60,7 +81,7 @@ func runWorkflowControllerTest() {
 	// 4. Execute the workflow.
 	//    (For this test, the `data` map is empty as our template is simple).
 	log.Println("Executing GenerateImageFromTemplate workflow...")
-	finalImage, err := controller.GenerateImageFromTemplate(imageID, templateID, nil)
+	finalImage, err := controller.GenerateImageFromTemplate(imageID, templateID)
 	if err != nil {
 		log.Fatalf("Workflow execution failed: %v", err)
 	}
@@ -174,6 +195,228 @@ func runMessageServiceTest() {
 		log.Fatalf("Message service test failed: Retrieved template is incorrect.")
 	}
 }
+******** file: ./internal/ui/app.go
+package ui
+
+import (
+	"image"
+	"image/color"
+	"image/draw"
+	"log"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/app"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/widget"
+	"github.com/david-lightman/go-sstv/internal/workflow"
+)
+
+type AppUI struct {
+	controller *workflow.Controller
+	app        fyne.App
+	mainWindow fyne.Window
+
+	txDisplay *canvas.Image
+
+	// NEW: Updated UI elements for our variables
+	remoteStationEntry *widget.Entry
+	signalReportSelect *widget.Select
+
+	queueData []string
+	queueList *widget.List
+
+	currentBgID string // get the current background image ID
+}
+
+func NewAppUI(controller *workflow.Controller) *AppUI {
+	a := app.NewWithID("com.example.gosstv")
+	w := a.NewWindow("Go-SSTV Image Formatter")
+
+	blankImg := image.NewRGBA(image.Rect(0, 0, 320, 256))
+	draw.Draw(blankImg, blankImg.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
+	txImg := canvas.NewImageFromImage(blankImg)
+	txImg.FillMode = canvas.ImageFillContain
+
+	ui := &AppUI{
+		controller:         controller,
+		app:                a,
+		mainWindow:         w,
+		txDisplay:          txImg,
+		remoteStationEntry: widget.NewEntry(), // Updated field
+		queueData:          []string{},
+		currentBgID:        "background_dark",
+	}
+
+	ui.queueList = widget.NewList(
+		func() int { return len(ui.queueData) },
+		func() fyne.CanvasObject { return widget.NewLabel("Template") },
+		func(id widget.ListItemID, item fyne.CanvasObject) {
+			item.(*widget.Label).SetText(ui.queueData[id])
+		},
+	)
+
+	return ui
+}
+
+func (a *AppUI) buildTxDisplay() fyne.CanvasObject {
+	return container.NewStack(canvas.NewRectangle(color.Black), a.txDisplay)
+}
+
+// Build the Image Gallery Panel
+func (a *AppUI) buildGallery() fyne.CanvasObject {
+	galleryBox := container.NewHBox()
+
+	// Helper to add a clickable thumbnail/button to the gallery
+	addGalleryItem := func(id string, label string) {
+		btn := widget.NewButton(label, func() {
+			a.currentBgID = id
+			// Immediately preview the selected image in the TX Display
+			img, err := a.controller.GetImage(id)
+			if err == nil {
+				a.txDisplay.Image = img
+				a.txDisplay.Refresh()
+			}
+		})
+		galleryBox.Add(btn)
+	}
+
+	// Add the default background that main.go loaded
+	addGalleryItem("background_dark", "Default Dark")
+
+	// "Load Image" Button opens the OS File Picker
+	loadBtn := widget.NewButton(" + Load Image... ", func() {
+		fd := dialog.NewFileOpen(func(reader fyne.URIReadCloser, err error) {
+			if err != nil || reader == nil {
+				return // User canceled or error
+			}
+
+			// Get the file path and close the reader (our service will open it)
+			path := reader.URI().Path()
+			id := reader.URI().Name() // Use filename as ID
+			reader.Close()
+
+			// Tell the backend to load and store it
+			err = a.controller.LoadAndAddImage(path, id)
+			if err != nil {
+				dialog.ShowError(err, a.mainWindow)
+				return
+			}
+
+			// Add it to our gallery UI
+			addGalleryItem(id, id)
+			galleryBox.Refresh()
+		}, a.mainWindow)
+		fd.Show()
+	})
+
+	return container.NewBorder(
+		widget.NewLabelWithStyle("IMAGE GALLERY", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		nil, loadBtn, nil,
+		container.NewHScroll(galleryBox), // Allows scrolling if you add many images
+	)
+}
+
+func (a *AppUI) buildRxDisplay() fyne.CanvasObject {
+	text := canvas.NewText("RX Display", color.White)
+	text.Alignment = fyne.TextAlignCenter
+	return container.NewStack(canvas.NewRectangle(color.Black), text)
+}
+
+func (a *AppUI) buildControlPanel() fyne.CanvasObject {
+	a.remoteStationEntry.SetPlaceHolder("Remote Station ($RSTATION)")
+	a.remoteStationEntry.OnChanged = func(val string) {
+		a.controller.SetVariable("RSTATION", val)
+	}
+
+	a.signalReportSelect = widget.NewSelect([]string{"P1", "P2", "P3", "P4", "P5"}, func(val string) {
+		a.controller.SetVariable("RPT", val)
+	})
+	a.signalReportSelect.SetSelected("P5")
+
+	generateButton := widget.NewButton("Generate & Queue", func() {
+		// CHANGED: Use a.currentBgID instead of hardcoded string
+		finalImg, err := a.controller.GenerateImageFromTemplate(a.currentBgID, "cq_call")
+		if err != nil {
+			log.Printf("Error: %v", err)
+			return
+		}
+
+		a.txDisplay.Image = finalImg
+		a.txDisplay.Refresh()
+
+		target := a.remoteStationEntry.Text
+		if target == "" {
+			target = "Unknown"
+		}
+		msg := "Sent to " + target
+		a.queueData = append([]string{msg}, a.queueData...)
+		a.queueList.Refresh()
+	})
+
+	return container.NewVBox(
+		widget.NewLabelWithStyle("STATION INFO", fyne.TextAlignCenter, fyne.TextStyle{Bold: true}),
+		a.remoteStationEntry,
+		widget.NewLabel("Signal Report:"),
+		a.signalReportSelect,
+		widget.NewLabel(""), // Spacer
+		generateButton,
+	)
+}
+
+func (a *AppUI) Start() {
+	log.Println("Starting UI...")
+	topLayout := container.NewGridWithColumns(3, a.buildTxDisplay(), a.buildRxDisplay(), a.buildControlPanel())
+
+	// Split the bottom layout into Gallery (top) and History (bottom)
+	galleryPanel := a.buildGallery()
+	historyPanel := container.NewBorder(widget.NewLabelWithStyle("MESSAGE HISTORY", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), nil, nil, nil, a.queueList)
+	bottomLayout := container.NewVSplit(galleryPanel, historyPanel)
+
+	mainSplit := container.NewVSplit(topLayout, bottomLayout)
+	mainSplit.Offset = 0.5 // 50/50 split so you can see the gallery clearly
+
+	a.mainWindow.SetContent(mainSplit)
+	a.mainWindow.Resize(fyne.NewSize(900, 700))
+	a.mainWindow.ShowAndRun()
+}
+******** file: ./internal/config/service.go
+package config
+
+import (
+	"encoding/json"
+	"os"
+)
+
+// UserConfig holds the permanent operator details.
+type UserConfig struct {
+	Callsign string `json:"callsign"` // $STATION
+	Location string `json:"location"` // $LOCATION
+	Grid     string `json:"grid"`     // $GRID
+}
+
+// Load reads the config from a file. If the file doesn't exist, it returns defaults.
+func Load(path string) (*UserConfig, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		// Return a default config if the file doesn't exist yet
+		return &UserConfig{Callsign: "NOCALL", Location: "Unknown", Grid: "Unknown"}, nil
+	}
+
+	var conf UserConfig
+	err = json.Unmarshal(data, &conf)
+	return &conf, err
+}
+
+// Save writes the current config to a file.
+func (c *UserConfig) Save(path string) error {
+	data, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0644)
+}
 ******** file: ./internal/message/service.go
 package message
 
@@ -214,6 +457,17 @@ func (s *Service) GetTemplate(id string) (string, error) {
 	}
 	log.Printf("Message service: Retrieved template with id '%s'", id)
 	return tmpl, nil
+}
+
+// AddToQueue adds a message string to the end of the history.
+func (s *Service) AddToQueue(msg string) {
+	s.queue = append(s.queue, msg)
+	log.Printf("Message service: Added '%s' to queue (Size: %d)", msg, len(s.queue))
+}
+
+// GetQueue returns all messages currently in the queue.
+func (s *Service) GetQueue() []string {
+	return s.queue
 }
 ******** file: ./internal/image/service.go
 package image
@@ -281,24 +535,27 @@ package workflow
 import (
 	"fmt"
 	"image"
+	"image/color"
 	"strings"
 
-	"github.com/david-lightman/go-sstv/internal/image"
+	imageservice "github.com/david-lightman/go-sstv/internal/image"
 	"github.com/david-lightman/go-sstv/internal/message"
 	"github.com/david-lightman/go-sstv/internal/rendering"
 )
 
 // Controller manages state and coordinates services.
 type Controller struct {
-	imageSvc   *image.Service
+	imageSvc   *imageservice.Service
 	messageSvc *message.Service
 	renderer   *rendering.Engine
+
+	// NEW: The registry for all $VARIABLES
+	variables map[string]string
 }
 
 // NewController creates and initializes a new Controller.
-// It requires the other services to be passed in (dependency injection).
 func NewController(
-	imageSvc *image.Service,
+	imageSvc *imageservice.Service,
 	messageSvc *message.Service,
 	renderer *rendering.Engine,
 ) *Controller {
@@ -306,45 +563,73 @@ func NewController(
 		imageSvc:   imageSvc,
 		messageSvc: messageSvc,
 		renderer:   renderer,
+		variables:  make(map[string]string),
 	}
 }
 
-// GenerateImageFromTemplate is our first complete workflow.
-// It uses the services to create a final rendered image.
-func (c *Controller) GenerateImageFromTemplate(imageID, templateID string, data map[string]string) (image.Image, error) {
-	// 1. Get the base image from the image service.
+// SetVariable updates a specific variable in the registry.
+func (c *Controller) SetVariable(key, value string) {
+	c.variables[key] = value
+}
+
+// ParseTemplate takes a message and replaces all known variables.
+func (c *Controller) ParseTemplate(template string) string {
+	result := template
+	for key, val := range c.variables {
+		placeholder := "$" + key
+		// Crucial Rule: If the value is empty, we leave the placeholder text.
+		if val != "" {
+			result = strings.ReplaceAll(result, placeholder, val)
+		}
+	}
+	return result
+}
+
+// GenerateImageFromTemplate no longer takes a 'data' map. It uses the internal registry.
+func (c *Controller) GenerateImageFromTemplate(imageID, templateID string) (image.Image, error) {
+	// 1. Get the base image.
 	baseImg, err := c.imageSvc.Get(imageID)
 	if err != nil {
 		return nil, fmt.Errorf("workflow failed: %w", err)
 	}
 
-	// 2. Get the message template from the message service.
-	template, err := c.messageSvc.GetTemplate(templateID)
+	// 2. Get the raw message template.
+	rawTemplate, err := c.messageSvc.GetTemplate(templateID)
 	if err != nil {
 		return nil, fmt.Errorf("workflow failed: %w", err)
 	}
 
-	// 3. Populate the template with data.
-	// This is a simple replacement for now.
-	finalText := template
-	for key, value := range data {
-		finalText = strings.ReplaceAll(finalText, "{"+key+"}", value)
-	}
+	// 3. Parse the template using the internal registry.
+	finalText := c.ParseTemplate(rawTemplate)
 
-	// 4. Use the rendering engine to draw the final text onto the image.
-	// For this example, we'll hardcode the render options.
+	// 4. Render the text.
 	renderOpts := rendering.RenderOptions{
 		FontPath: "LiberationSans-Regular.ttf",
 		FontSize: 24,
 		DPI:      72,
-		Color:    image.White,
+		Color:    color.White,
 	}
+
 	finalImage, err := c.renderer.RenderTextOnImage(baseImg, finalText, renderOpts)
 	if err != nil {
 		return nil, fmt.Errorf("workflow failed during rendering: %w", err)
 	}
 
 	return finalImage, nil
+}
+
+// GetImage retrieves a loaded image by its ID.
+func (c *Controller) GetImage(id string) (image.Image, error) {
+	return c.imageSvc.Get(id)
+}
+
+// LoadAndAddImage uses the image service to load a file from disk and store it.
+func (c *Controller) LoadAndAddImage(path string, id string) error {
+	img, err := c.imageSvc.LoadFromFile(path)
+	if err != nil {
+		return err
+	}
+	return c.imageSvc.Add(id, img)
 }
 ******** file: ./internal/rendering/engine.go
 package rendering
@@ -355,6 +640,7 @@ import (
 	"image/color"
 	"image/draw"
 	"io/ioutil"
+	"strings" // NEW: Required for splitting multiline text
 
 	"github.com/golang/freetype"
 	"golang.org/x/image/font"
@@ -400,10 +686,19 @@ func (e *Engine) RenderTextOnImage(baseImg image.Image, text string, options Ren
 	c.SetSrc(image.NewUniform(options.Color))
 	c.SetHinting(font.HintingFull)
 
+	// NEW: Multiline support
+	// Calculate line height (adding 20% padding to the font size)
+	lineHeight := c.PointToFixed(options.FontSize * 1.2)
 	pt := freetype.Pt(10, 10+int(c.PointToFixed(options.FontSize)>>6))
-	_, err = c.DrawString(text, pt)
-	if err != nil {
-		return nil, fmt.Errorf("failed to draw text: %w", err)
+
+	// Split the text by newline characters and draw each line
+	for _, line := range strings.Split(text, "\n") {
+		_, err = c.DrawString(line, pt)
+		if err != nil {
+			return nil, fmt.Errorf("failed to draw text line: %w", err)
+		}
+		// Move the Y coordinate down for the next line
+		pt.Y += lineHeight
 	}
 
 	return newImg, nil
