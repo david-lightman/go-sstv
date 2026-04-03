@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
@@ -12,19 +11,37 @@ import (
 	imageservice "github.com/david-lightman/go-sstv/internal/image"
 	messageservice "github.com/david-lightman/go-sstv/internal/message"
 	"github.com/david-lightman/go-sstv/internal/rendering"
+	"github.com/david-lightman/go-sstv/internal/ui"
 	"github.com/david-lightman/go-sstv/internal/workflow"
 )
 
 func main() {
-	// We run our two test functions to ensure everything still works.
-	runRenderingEngineTest()
-	fmt.Println("\n------------------------------------------\n")
-	runImageServiceTest()
-	fmt.Println("\n------------------------------------------\n")
-	runMessageServiceTest()
+	log.Println("Application starting...")
 
-	fmt.Println("\n------------------------------------------\n")
-	runWorkflowControllerTest()
+	imgSvc := imageservice.NewService()
+	msgSvc := messageservice.NewService()
+	renderer := rendering.NewEngine()
+	log.Println("Backend services initialized.")
+
+	// PRE-POPULATE DATA FOR TESTING
+	baseImg := image.NewRGBA(image.Rect(0, 0, 320, 256))
+	draw.Draw(baseImg, baseImg.Bounds(), &image.Uniform{color.RGBA{20, 40, 60, 255}}, image.Point{}, draw.Src)
+	imgSvc.Add("background_dark", baseImg)
+	msgSvc.AddTemplate("cq_call", "CQ CQ de {CALLSIGN}")
+
+	// 2. Inject the services into a new workflow controller.
+	controller := workflow.NewController(imgSvc, msgSvc, renderer)
+	log.Println("Workflow controller initialized.")
+
+	// 3. Create the UI, passing in the controller.
+	appUI := ui.NewAppUI(controller)
+	log.Println("UI initialized.")
+
+	// 4. Start the UI. This will open the application window.
+	// This call blocks until the app is closed.
+	appUI.Start()
+
+	log.Println("Application closing.")
 }
 
 // runWorkflowControllerTest initializes all services and tests the controller.

@@ -38,3 +38,14 @@ func (s *Service) GetTemplate(id string) (string, error) {
 	log.Printf("Message service: Retrieved template with id '%s'", id)
 	return tmpl, nil
 }
+
+// AddToQueue adds a message string to the end of the history.
+func (s *Service) AddToQueue(msg string) {
+	s.queue = append(s.queue, msg)
+	log.Printf("Message service: Added '%s' to queue (Size: %d)", msg, len(s.queue))
+}
+
+// GetQueue returns all messages currently in the queue.
+func (s *Service) GetQueue() []string {
+	return s.queue
+}

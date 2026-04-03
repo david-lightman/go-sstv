@@ -1,2 +1,50 @@
-bob
-*png
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Compiled Go binaries (you might compile your app to an executable named 'go-sstv' or 'main')
+main
+go-sstv
+*.app
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool
+*.out
+
+# Dependency directories (Go modules cache)
+vendor/
+
+# Go workspace file
+go.work
+go.work.sum
+
+# IDEs and Editors
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS specific
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+
+# Fyne specific / Cross-compilation outputs
+fyne-cross/
+*.syso
+
+# Project specific temporary and output files
+output.png
+final_output.png
+test_image*.png
+
+# Ignore the local config file so your personal Call Sign/Location isn't committed
+config.json
+
