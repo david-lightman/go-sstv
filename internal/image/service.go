@@ -57,3 +57,9 @@ func (s *Service) LoadFromFile(path string) (image.Image, error) {
 	log.Printf("Image service: Loaded image from path '%s'", path)
 	return img, nil
 }
+
+// Remove deletes an image from memory.
+func (s *Service) Remove(id string) {
+	delete(s.images, id)
+	log.Printf("Image service: Removed image with id '%s'", id)
+}

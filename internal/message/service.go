@@ -1,51 +1,92 @@
 package message
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 )
 
-// Service manages message templates and the message queue.
 type Service struct {
-	templates map[string]string
-	queue     []string
+	templates    map[string]string
+	templateFile string
+	queue        []string
 }
 
-// NewService creates and initializes a new MessageService.
 func NewService() *Service {
-	return &Service{
-		templates: make(map[string]string),
-		queue:     make([]string, 0),
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		log.Println("Warning: Could not find home directory, using local templates.json")
+		homeDir = "."
+	}
+
+	configDir := filepath.Join(homeDir, ".gosstv")
+	os.MkdirAll(configDir, 0755)
+
+	s := &Service{
+		templates:    make(map[string]string),
+		templateFile: filepath.Join(configDir, "templates.json"),
+		queue:        make([]string, 0),
+	}
+
+	s.loadTemplates()
+	return s
+}
+
+func (s *Service) loadTemplates() {
+	data, err := os.ReadFile(s.templateFile)
+	if err != nil {
+		s.templates["CQ Call"] = "CQSSTV CQSSTV\nde $STATION"
+		s.saveTemplates()
+		return
+	}
+
+	if err := json.Unmarshal(data, &s.templates); err != nil {
+		log.Printf("Error parsing templates file: %v", err)
 	}
 }
 
-// AddTemplate stores a message template with a given ID.
-func (s *Service) AddTemplate(id, text string) error {
-	if _, exists := s.templates[id]; exists {
-		return fmt.Errorf("template with id '%s' already exists", id)
+func (s *Service) saveTemplates() error {
+	data, err := json.MarshalIndent(s.templates, "", "  ")
+	if err != nil {
+		return err
 	}
-	s.templates[id] = text
-	log.Printf("Message service: Added template with id '%s'", id)
-	return nil
+	return os.WriteFile(s.templateFile, data, 0644)
 }
 
-// GetTemplate retrieves a message template by its ID.
-func (s *Service) GetTemplate(id string) (string, error) {
-	tmpl, exists := s.templates[id]
+func (s *Service) AddTemplate(name, text string) error {
+	s.templates[name] = text
+	log.Printf("Message service: Saved template '%s'", name)
+	return s.saveTemplates()
+}
+
+func (s *Service) DeleteTemplate(name string) error {
+	delete(s.templates, name)
+	log.Printf("Message service: Deleted template '%s'", name)
+	return s.saveTemplates()
+}
+
+func (s *Service) GetTemplate(name string) (string, error) {
+	tmpl, exists := s.templates[name]
 	if !exists {
-		return "", fmt.Errorf("template with id '%s' not found", id)
+		return "", fmt.Errorf("template '%s' not found", name)
 	}
-	log.Printf("Message service: Retrieved template with id '%s'", id)
 	return tmpl, nil
 }
 
-// AddToQueue adds a message string to the end of the history.
-func (s *Service) AddToQueue(msg string) {
-	s.queue = append(s.queue, msg)
-	log.Printf("Message service: Added '%s' to queue (Size: %d)", msg, len(s.queue))
+func (s *Service) GetAllTemplateNames() []string {
+	names := make([]string, 0, len(s.templates))
+	for name := range s.templates {
+		names = append(names, name)
+	}
+	return names
 }
 
-// GetQueue returns all messages currently in the queue.
+func (s *Service) AddToQueue(msg string) {
+	s.queue = append(s.queue, msg)
+}
+
 func (s *Service) GetQueue() []string {
 	return s.queue
 }

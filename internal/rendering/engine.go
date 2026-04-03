@@ -8,7 +8,8 @@ import (
 	"strings"
 
 	"github.com/golang/freetype"
-	"golang.org/x/image/draw" // NEW: High-quality scaling
+	"github.com/golang/freetype/truetype"
+	"golang.org/x/image/draw"
 	"golang.org/x/image/font"
 )
 
@@ -17,18 +18,17 @@ type RenderOptions struct {
 	FontSize          float64
 	DPI               float64
 	Color             color.Color
-	DrawBackgroundBox bool // NEW: User setting for text visibility
+	DrawBackgroundBox bool
+	Position          string // NEW: 9-point anchor position
 }
 
 type Engine struct{}
 
 func NewEngine() *Engine { return &Engine{} }
 
-// FormatImage resizes and letterboxes an image to exact target dimensions.
 func (e *Engine) FormatImage(src image.Image, targetW, targetH int) image.Image {
 	bounds := src.Bounds()
-	srcW, srcH := bounds.Dx(), bounds.Dy()
-	ratioSrc := float64(srcW) / float64(srcH)
+	ratioSrc := float64(bounds.Dx()) / float64(bounds.Dy())
 	ratioDst := float64(targetW) / float64(targetH)
 
 	var drawW, drawH int
@@ -47,7 +47,6 @@ func (e *Engine) FormatImage(src image.Image, targetW, targetH int) image.Image 
 	offsetY := (targetH - drawH) / 2
 	dstRect := image.Rect(offsetX, offsetY, offsetX+drawW, offsetY+drawH)
 
-	// High-quality BiLinear scaling
 	draw.BiLinear.Scale(dst, dstRect, src, bounds, draw.Over, nil)
 	return dst
 }
@@ -57,7 +56,8 @@ func (e *Engine) RenderTextOnImage(baseImg image.Image, text string, options Ren
 	if err != nil {
 		return nil, fmt.Errorf("failed to read font file: %w", err)
 	}
-	f, err := freetype.ParseFont(fontBytes)
+
+	f, err := truetype.Parse(fontBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse font: %w", err)
 	}
@@ -65,6 +65,50 @@ func (e *Engine) RenderTextOnImage(baseImg image.Image, text string, options Ren
 	bounds := baseImg.Bounds()
 	newImg := image.NewRGBA(bounds)
 	draw.Draw(newImg, bounds, baseImg, image.Point{}, draw.Src)
+
+	face := truetype.NewFace(f, &truetype.Options{Size: options.FontSize, DPI: options.DPI, Hinting: font.HintingFull})
+	defer face.Close()
+
+	lines := strings.Split(text, "\n")
+	metrics := face.Metrics()
+	lineHeight := metrics.Height.Ceil()
+	totalHeight := len(lines) * lineHeight
+
+	// Measure maximum width of the text block for the tight box
+	maxWidth := 0
+	for _, line := range lines {
+		w := font.MeasureString(face, line).Ceil()
+		if w > maxWidth {
+			maxWidth = w
+		}
+	}
+
+	padX, padY := 15, 10
+
+	// --- POSITION MATH ---
+	// 1. Determine Y Coordinate
+	startY := (bounds.Dy() - totalHeight) / 2 // Default: Middle
+	if strings.Contains(options.Position, "Top") {
+		startY = padY
+	} else if strings.Contains(options.Position, "Bottom") {
+		startY = bounds.Dy() - totalHeight - padY
+	}
+
+	// 2. Determine X Coordinate (Center of the text block)
+	blockCenterX := bounds.Dx() / 2 // Default: Center
+	if strings.Contains(options.Position, "Left") {
+		blockCenterX = padX + (maxWidth / 2)
+	} else if strings.Contains(options.Position, "Right") {
+		blockCenterX = bounds.Dx() - padX - (maxWidth / 2)
+	}
+
+	// Draw tight background box if requested
+	if options.DrawBackgroundBox && len(strings.TrimSpace(text)) > 0 {
+		boxX1 := blockCenterX - (maxWidth / 2) - padX
+		boxX2 := blockCenterX + (maxWidth / 2) + padX
+		boxRect := image.Rect(boxX1, startY-padY, boxX2, startY+totalHeight+padY)
+		draw.Draw(newImg, boxRect, &image.Uniform{color.RGBA{0, 0, 0, 150}}, image.Point{}, draw.Over)
+	}
 
 	c := freetype.NewContext()
 	c.SetDPI(options.DPI)
@@ -75,20 +119,16 @@ func (e *Engine) RenderTextOnImage(baseImg image.Image, text string, options Ren
 	c.SetSrc(image.NewUniform(options.Color))
 	c.SetHinting(font.HintingFull)
 
-	lineHeight := c.PointToFixed(options.FontSize * 1.2)
-	pt := freetype.Pt(10, 10+int(c.PointToFixed(options.FontSize)>>6))
-
-	for _, line := range strings.Split(text, "\n") {
-		if options.DrawBackgroundBox {
-			// Draw a semi-transparent dark box behind the text
-			boxRect := image.Rect(5, int(pt.Y>>6)-int(options.FontSize), bounds.Max.X-5, int(pt.Y>>6)+5)
-			draw.Draw(newImg, boxRect, &image.Uniform{color.RGBA{0, 0, 0, 150}}, image.Point{}, draw.Over)
-		}
-		_, err = c.DrawString(line, pt)
+	// Draw text perfectly centered within its allocated block
+	currentY := startY + metrics.Ascent.Ceil()
+	for _, line := range lines {
+		w := font.MeasureString(face, line).Ceil()
+		startX := blockCenterX - (w / 2)
+		_, err = c.DrawString(line, freetype.Pt(startX, currentY))
 		if err != nil {
-			return nil, fmt.Errorf("failed to draw text line: %w", err)
+			return nil, err
 		}
-		pt.Y += lineHeight
+		currentY += lineHeight
 	}
 
 	return newImg, nil

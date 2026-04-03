@@ -18,7 +18,7 @@ func main() {
 	log.Println("Application starting...")
 
 	// 1. Load User Config (will create defaults if config.json is missing)
-	userConf, _ := config.Load("config.json")
+	userConf, _ := config.Load()
 	log.Printf("Loaded Config for Callsign: %s", userConf.Callsign)
 
 	imgSvc := imageservice.NewService()
@@ -29,8 +29,6 @@ func main() {
 	baseImg := image.NewRGBA(image.Rect(0, 0, 320, 256))
 	draw.Draw(baseImg, baseImg.Bounds(), &image.Uniform{color.RGBA{20, 40, 60, 255}}, image.Point{}, draw.Src)
 	imgSvc.Add("background_dark", baseImg)
-
-	msgSvc.AddTemplate("cq_call", "$RSTATION de $STATION\n$RPT from $LOCATION")
 
 	// 3. Initialize Controller & Setup Variables
 	controller := workflow.NewController(imgSvc, msgSvc, renderer)
