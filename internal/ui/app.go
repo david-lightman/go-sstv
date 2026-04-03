@@ -22,6 +22,7 @@ import (
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+
 	"github.com/david-lightman/go-sstv/internal/audio"
 	"github.com/david-lightman/go-sstv/internal/config"
 	"github.com/david-lightman/go-sstv/internal/modem"
@@ -61,14 +62,17 @@ func newClickableGalleryItem(img *canvas.Image, tap func(), rightTap func(*fyne.
 	c.ExtendBaseWidget(c)
 	return c
 }
+
 func (c *clickableGalleryItem) CreateRenderer() fyne.WidgetRenderer {
 	return widget.NewSimpleRenderer(c.img)
 }
+
 func (c *clickableGalleryItem) Tapped(_ *fyne.PointEvent) {
 	if c.onTapped != nil {
 		c.onTapped()
 	}
 }
+
 func (c *clickableGalleryItem) TappedSecondary(pe *fyne.PointEvent) {
 	if c.onRightTapped != nil {
 		c.onRightTapped(pe)
@@ -86,9 +90,11 @@ func newClickableDisplay(content fyne.CanvasObject, rightTap func(*fyne.PointEve
 	c.ExtendBaseWidget(c)
 	return c
 }
+
 func (c *clickableDisplay) CreateRenderer() fyne.WidgetRenderer {
 	return widget.NewSimpleRenderer(c.content)
 }
+
 func (c *clickableDisplay) TappedSecondary(pe *fyne.PointEvent) {
 	if c.onRightTapped != nil {
 		c.onRightTapped(pe)
@@ -105,8 +111,9 @@ type AppUI struct {
 
 	isTransmitting bool
 	abortTx        chan bool
-	currentBgID    string
-	galleryPaths   map[string]string
+
+	currentBgID  string
+	galleryPaths map[string]string
 
 	remoteStationEntry *widget.Entry
 	signalReportEntry  *widget.SelectEntry
@@ -126,6 +133,10 @@ type AppUI struct {
 	appTheme      string
 	showTxNotif   bool
 	showSystemLog bool
+
+	cwIdEnabled bool
+	cwIdFreq    float64
+	cwIdWPM     int
 }
 
 func NewAppUI(controller *workflow.Controller) *AppUI {
@@ -167,6 +178,7 @@ func NewAppUI(controller *workflow.Controller) *AppUI {
 			item.(*widget.Label).SetText(ui.controller.GetQueue()[id])
 		},
 	)
+
 	return ui
 }
 
@@ -220,6 +232,7 @@ func (a *AppUI) loadBackground(id string) {
 
 func (a *AppUI) buildTxDisplay() fyne.CanvasObject {
 	stack := container.NewStack(canvas.NewRectangle(color.Black), a.txBgImage)
+
 	clickable := newClickableDisplay(stack, func(pe *fyne.PointEvent) {
 		menu := fyne.NewMenu("",
 			fyne.NewMenuItem("Clear Background", func() { a.loadBackground("background_dark") }),
@@ -243,6 +256,7 @@ func (a *AppUI) buildTxDisplay() fyne.CanvasObject {
 		)
 		widget.ShowPopUpMenuAtPosition(menu, a.mainWindow.Canvas(), pe.AbsolutePosition)
 	})
+
 	return widget.NewCard("TX Display", "Active Image (Right-click to save)", clickable)
 }
 
@@ -260,6 +274,7 @@ func (a *AppUI) addGalleryItem(id string, filepath string) {
 	}
 
 	a.galleryPaths[id] = filepath
+
 	thumb := canvas.NewImageFromImage(img)
 	thumb.FillMode = canvas.ImageFillContain
 	bgRect := canvas.NewRectangle(color.RGBA{30, 30, 30, 255})
@@ -281,7 +296,6 @@ func (a *AppUI) addGalleryItem(id string, filepath string) {
 						if del {
 							a.galleryWrap.Remove(sizedCard)
 							a.galleryWrap.Refresh()
-
 							delete(a.galleryPaths, id)
 							a.controller.RemoveImage(id)
 
@@ -383,6 +397,7 @@ func (a *AppUI) showAddBlankImageDialog() {
 		"Red": color.RGBA{150, 0, 0, 255}, "Green": color.RGBA{0, 150, 0, 255},
 		"Blue": color.RGBA{0, 0, 150, 255}, "Yellow": color.RGBA{200, 200, 0, 255}, "Gray": color.RGBA{100, 100, 100, 255},
 	}
+
 	colorSelect := widget.NewSelect([]string{"Dark Blue", "Black", "White", "Red", "Green", "Blue", "Yellow", "Gray"}, nil)
 	colorSelect.SetSelected("Dark Blue")
 
@@ -404,7 +419,6 @@ func (a *AppUI) showLoadImageDialog() {
 		}
 		path := reader.URI().Path()
 		reader.Close()
-
 		if err := a.importImageToGallery(path); err != nil {
 			dialog.ShowError(err, a.mainWindow)
 		}
@@ -414,7 +428,6 @@ func (a *AppUI) showLoadImageDialog() {
 
 func (a *AppUI) buildGallery() fyne.CanvasObject {
 	scrollArea := container.NewHScroll(a.galleryWrap)
-
 	clickableArea := newClickableDisplay(scrollArea, func(pe *fyne.PointEvent) {
 		menu := fyne.NewMenu("",
 			fyne.NewMenuItem("Add Image File...", a.showLoadImageDialog),
@@ -424,11 +437,9 @@ func (a *AppUI) buildGallery() fyne.CanvasObject {
 		)
 		widget.ShowPopUpMenuAtPosition(menu, a.mainWindow.Canvas(), pe.AbsolutePosition)
 	})
-
 	return widget.NewCard("Image Gallery", "Drag & Drop files, or Right-Click to load", clickableArea)
 }
 
-// --- HOTKEYS ---
 // --- HOTKEYS ---
 func (a *AppUI) setupShortcuts() {
 	ctrlEnter := &desktop.CustomShortcut{KeyName: fyne.KeyReturn, Modifier: fyne.KeyModifierShortcutDefault}
@@ -440,7 +451,6 @@ func (a *AppUI) setupShortcuts() {
 	ctrlP := &desktop.CustomShortcut{KeyName: fyne.KeyP, Modifier: fyne.KeyModifierShortcutDefault}
 	a.mainWindow.Canvas().AddShortcut(ctrlP, func(shortcut fyne.Shortcut) {
 		a.mainWindow.Canvas().Focus(nil)
-
 		positions := []string{"Top Left", "Top Center", "Top Right", "Middle Left", "Center", "Middle Right", "Bottom Left", "Bottom Center", "Bottom Right"}
 		currIdx := -1
 		for i, p := range positions {
@@ -451,7 +461,6 @@ func (a *AppUI) setupShortcuts() {
 		}
 		nextIdx := (currIdx + 1) % len(positions)
 		a.textPosition = positions[nextIdx]
-
 		conf, _ := config.Load()
 		conf.TextPosition = a.textPosition
 		conf.Save()
@@ -496,10 +505,8 @@ func (a *AppUI) setupShortcuts() {
 
 	ctrlPlus := &desktop.CustomShortcut{KeyName: fyne.KeyEqual, Modifier: fyne.KeyModifierShortcutDefault}
 	a.mainWindow.Canvas().AddShortcut(ctrlPlus, func(s fyne.Shortcut) { changeSize(2) })
-
 	ctrlPlusNumpad := &desktop.CustomShortcut{KeyName: fyne.KeyPlus, Modifier: fyne.KeyModifierShortcutDefault}
 	a.mainWindow.Canvas().AddShortcut(ctrlPlusNumpad, func(s fyne.Shortcut) { changeSize(2) })
-
 	ctrlMinus := &desktop.CustomShortcut{KeyName: fyne.KeyMinus, Modifier: fyne.KeyModifierShortcutDefault}
 	a.mainWindow.Canvas().AddShortcut(ctrlMinus, func(s fyne.Shortcut) { changeSize(-2) })
 
@@ -538,8 +545,16 @@ func (a *AppUI) showSettingsDialog() {
 
 	themeSelect := widget.NewSelect([]string{"OS", "Dark", "Light"}, nil)
 	themeSelect.SetSelected(a.appTheme)
+
 	sizeEntry := widget.NewEntry()
 	sizeEntry.SetText(fmt.Sprintf("%.0f", a.textSize))
+
+	cwCheck := widget.NewCheck("Append CW ID after TX", nil)
+	cwCheck.SetChecked(a.cwIdEnabled)
+	cwFreqEntry := widget.NewEntry()
+	cwFreqEntry.SetText(fmt.Sprintf("%.0f", a.cwIdFreq))
+	cwWPMEntry := widget.NewEntry()
+	cwWPMEntry.SetText(fmt.Sprintf("%d", a.cwIdWPM))
 
 	colorRect := canvas.NewRectangle(a.textColor)
 	colorRect.SetMinSize(fyne.NewSize(30, 30))
@@ -587,6 +602,12 @@ func (a *AppUI) showSettingsDialog() {
 		widget.NewFormItem("Font Size", sizeEntry),
 		widget.NewFormItem("Font Color", colorBox),
 		widget.NewFormItem("Background Box", bgCheck),
+
+		widget.NewFormItem("---", widget.NewLabel("MORSE CODE (CW) ID")),
+		widget.NewFormItem("Enable CW ID", cwCheck),
+		widget.NewFormItem("Frequency (Hz)", cwFreqEntry),
+		widget.NewFormItem("Speed (WPM)", cwWPMEntry),
+
 		widget.NewFormItem("---", widget.NewLabel("STATION VARIABLES")),
 		widget.NewFormItem("Callsign ($STATION)", callsignEntry),
 		widget.NewFormItem("Name ($NAME)", nameEntry),
@@ -603,7 +624,6 @@ func (a *AppUI) showSettingsDialog() {
 
 	scrollForm := container.NewVScroll(form)
 	scrollForm.SetMinSize(fyne.NewSize(450, 400))
-
 	content := container.NewVBox(scrollForm, resetBtn)
 
 	dialog.ShowCustomConfirm("Application Settings", "Save", "Cancel", content, func(save bool) {
@@ -625,16 +645,26 @@ func (a *AppUI) showSettingsDialog() {
 			conf.TextPosition = posSelect.Selected
 			conf.ShowSystemLog = logCheck.Checked
 
+			conf.CWIdEnabled = cwCheck.Checked
+			a.cwIdEnabled = cwCheck.Checked
+
+			if freq, err := strconv.ParseFloat(cwFreqEntry.Text, 64); err == nil && freq >= 300 && freq <= 3000 {
+				conf.CWIdFreq = freq
+				a.cwIdFreq = freq
+			}
+			if wpm, err := strconv.Atoi(cwWPMEntry.Text); err == nil && wpm >= 5 && wpm <= 60 {
+				conf.CWIdWPM = wpm
+				a.cwIdWPM = wpm
+			}
+
 			var s float64
 			fmt.Sscanf(sizeEntry.Text, "%f", &s)
 			if s >= 8 && s <= 144 {
 				a.textSize = s
 				conf.TextSize = s
 			}
-
 			a.textColor = pickedColor
 			conf.TextColor = colorToHex(pickedColor)
-
 			conf.Save()
 
 			a.applyTheme(conf.Theme)
@@ -725,6 +755,19 @@ func (a *AppUI) toggleTransmitState() {
 			return
 		}
 
+		var finalStream io.Reader = pcmStream
+
+		// Append CW ID seamlessly to the audio stream if enabled
+		if a.cwIdEnabled {
+			callsign := a.controller.ParseTemplate("$STATION")
+			if callsign != "" && callsign != "NOCALL" {
+				cwText := "DE " + callsign
+				log.Printf("Generating CW ID '%s' at %dWPM (%.0fHz)", cwText, a.cwIdWPM, a.cwIdFreq)
+				cwStream := modem.GenerateCW(cwText, a.cwIdWPM, a.cwIdFreq)
+				finalStream = io.MultiReader(pcmStream, cwStream)
+			}
+		}
+
 		log.Println("Initializing audio player...")
 		player, err := audio.NewPlayer()
 		if err != nil {
@@ -733,9 +776,8 @@ func (a *AppUI) toggleTransmitState() {
 		}
 
 		log.Println("Starting transmission playback...")
-
 		// This will block until finished or a.abortTx is triggered
-		err = player.Play(pcmStream, a.abortTx)
+		err = player.Play(finalStream, a.abortTx)
 
 		if err != nil && err.Error() == "playback aborted by user" {
 			a.controller.AddToQueue("ABORTED to " + target)
@@ -775,6 +817,7 @@ func (a *AppUI) buildControlPanel() fyne.CanvasObject {
 
 	a.transmitBtn = widget.NewButton("TRANSMIT", a.toggleTransmitState)
 	a.transmitBtn.Importance = widget.HighImportance
+
 	settingsBtn := widget.NewButtonWithIcon("", theme.SettingsIcon(), a.showSettingsDialog)
 
 	actionCard := widget.NewCard("Transmitter", "Mode & Output", container.NewVBox(
@@ -811,7 +854,6 @@ func (a *AppUI) buildControlPanel() fyne.CanvasObject {
 			}
 		}, a.mainWindow)
 	})
-
 	deleteTmplBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
 		selected := a.templateSelect.Selected
 		if selected == "" {
@@ -841,7 +883,6 @@ func (a *AppUI) buildControlPanel() fyne.CanvasObject {
 
 func (a *AppUI) Start() {
 	log.Println("Starting UI...")
-
 	a.setupShortcuts()
 
 	conf, _ := config.Load()
@@ -851,6 +892,10 @@ func (a *AppUI) Start() {
 	a.textPosition = conf.TextPosition
 	a.textSize = conf.TextSize
 	a.textColor = hexToColor(conf.TextColor)
+
+	a.cwIdEnabled = conf.CWIdEnabled
+	a.cwIdFreq = conf.CWIdFreq
+	a.cwIdWPM = conf.CWIdWPM
 
 	a.controller.SetVariable("STATION", conf.Callsign)
 	a.controller.SetVariable("LOCATION", conf.Location)
@@ -873,7 +918,6 @@ func (a *AppUI) Start() {
 			conf.Save()
 		}
 	}
-
 	a.loadBackground(a.currentBgID)
 
 	a.mainWindow.SetOnDropped(func(pos fyne.Position, uris []fyne.URI) {
@@ -900,7 +944,6 @@ func (a *AppUI) Start() {
 	leftSide.SetOffset(0.7)
 
 	controls := container.NewGridWrap(fyne.NewSize(300, 600), a.buildControlPanel())
-
 	mainSplit := container.NewHSplit(leftSide, controls)
 	mainSplit.SetOffset(1.0)
 

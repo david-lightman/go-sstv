@@ -1,19 +1,17 @@
 module github.com/david-lightman/go-sstv
 
-go 1.26.1
+go 1.25.0
 
 require (
+	github.com/ebitengine/oto/v3 v3.4.0
 	github.com/golang/freetype v0.0.0-20170609003504-e2365dfdc4a0
-	golang.org/x/image v0.38.0
+	golang.org/x/image v0.24.0
 )
 
-require (
-	github.com/ebitengine/oto/v3 v3.4.0 // indirect
-	github.com/ebitengine/purego v0.9.0 // indirect
-)
+require github.com/ebitengine/purego v0.9.0 // indirect
 
 require (
-	fyne.io/fyne/v2 v2.7.3
+	fyne.io/fyne/v2 v2.6.0
 	fyne.io/systray v1.12.0 // indirect
 	github.com/BurntSushi/toml v1.5.0 // indirect
 	github.com/davecgh/go-spew v1.1.1 // indirect

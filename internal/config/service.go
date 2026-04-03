@@ -24,6 +24,9 @@ type UserConfig struct {
 	TextSize      float64           `json:"text_size"`
 	TextColor     string            `json:"text_color"`
 	ShowSystemLog bool              `json:"show_system_log"`
+	CWIdEnabled   bool              `json:"cw_id_enabled"`
+	CWIdFreq      float64           `json:"cw_id_freq"`
+	CWIdWPM       int               `json:"cw_id_wpm"`
 	GalleryImages map[string]string `json:"gallery_images"`
 }
 
@@ -63,6 +66,12 @@ func Load() (*UserConfig, error) {
 	}
 	if conf.GalleryImages == nil {
 		conf.GalleryImages = make(map[string]string)
+	}
+	if conf.CWIdFreq == 0 {
+		conf.CWIdFreq = 800.0
+	}
+	if conf.CWIdWPM == 0 {
+		conf.CWIdWPM = 20
 	}
 
 	return &conf, err
