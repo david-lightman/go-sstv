@@ -8,11 +8,11 @@ import (
 	"image/png"
 	"io"
 	"log"
-	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -107,10 +107,11 @@ type AppUI struct {
 	app        fyne.App
 	mainWindow fyne.Window
 
-	txBgImage    *canvas.Image
-	txFinalImage image.Image
-	rxBgImage    *canvas.Image
-	rxFinalImage image.Image
+	txBgImage     *canvas.Image
+	txFinalImage  image.Image
+	rxBgImage     *canvas.Image
+	rxFinalImage  *image.RGBA // CHANGED: Explicit RGBA pointer for in-place mutation
+	rxOverlayText *canvas.Text
 
 	isTransmitting bool
 	abortTx        chan bool
@@ -143,7 +144,9 @@ type AppUI struct {
 	cwIdEnabled bool
 	cwIdFreq    float64
 	cwIdWPM     int
-	rxDevice    string // NEW: Selected audio input device
+	rxDevice    string
+
+	receiverSession atomic.Uint64
 }
 
 func NewAppUI(controller *workflow.Controller) *AppUI {
@@ -168,8 +171,9 @@ func NewAppUI(controller *workflow.Controller) *AppUI {
 		controller:         controller,
 		app:                a,
 		mainWindow:         w,
-		txBgImage:          bgImage, // Pure WYSIWYG. No floating text containers.
+		txBgImage:          bgImage,
 		rxBgImage:          rxBgImage,
+		rxFinalImage:       rxBlankImg, // Store the permanent pointer
 		remoteStationEntry: widget.NewEntry(),
 		messageEditor:      widget.NewMultiLineEntry(),
 		galleryWrap:        container.NewHBox(),
@@ -210,21 +214,17 @@ func (a *AppUI) applyTheme(themeName string) {
 	}
 }
 
-// Helper function to calculate frequency by counting zero-crossings
-func calculateFrequency(samples []int16, sampleRate float64) float64 {
-	crossings := 0
-	for i := 1; i < len(samples); i++ {
-		// If the previous sample was negative/zero and current is positive (or vice versa)
-		if (samples[i-1] <= 0 && samples[i] > 0) || (samples[i-1] > 0 && samples[i] <= 0) {
-			crossings++
-		}
-	}
-	// Frequency = (Crossings / 2) / Duration
-	duration := float64(len(samples)) / sampleRate
-	return (float64(crossings) / 2.0) / duration
+func (a *AppUI) runOnUI(fn func()) {
+	fyne.Do(fn)
+}
+
+func (a *AppUI) runOnUIAndWait(fn func()) {
+	fyne.DoAndWait(fn)
 }
 
 func (a *AppUI) initReceiver() {
+	sessionID := a.receiverSession.Add(1)
+
 	if a.listener != nil {
 		a.listener.Stop()
 		a.listener.Close()
@@ -234,51 +234,63 @@ func (a *AppUI) initReceiver() {
 	if err != nil {
 		log.Printf("RX Error: Could not initialize microphone: %v", err)
 		a.controller.AddToQueue("RX Error: No microphone found")
+		if a.queueList != nil {
+			a.runOnUI(func() {
+				a.queueList.Refresh()
+			})
+		}
 		return
 	}
 	a.listener = l
+	listener := l
 
-	err = a.listener.Start()
+	err = listener.Start()
 	if err != nil {
 		log.Printf("RX Error: Could not start microphone: %v", err)
+		listener.Close()
+		a.listener = nil
 		return
 	}
 
 	log.Printf("RX Auto-Receive initialized. Listening to: %s\n", a.rxDevice)
 
-	// NEW: Initialize our Demodulator State Machine
 	demod := modem.NewDemodulator(48000.0)
+	// IMPORTANT: Pass our permanent UI buffer to the demodulator.
+	// This prevents Fyne from destroying/recreating OpenGL textures!
+	demod.OutputImage = a.rxFinalImage
+
+	demod.OnStart = func() {
+		if a.receiverSession.Load() != sessionID {
+			return
+		}
+		a.runOnUI(func() {
+			a.rxOverlayText.Color = color.Transparent
+			a.rxOverlayText.Refresh()
+			a.rxBgImage.Refresh()
+		})
+	}
+
+	demod.OnLineDone = func() {
+		if a.receiverSession.Load() != sessionID {
+			return
+		}
+		a.runOnUI(func() {
+			a.rxBgImage.Refresh()
+		})
+	}
 
 	go func() {
-		var logThrottle int
-		for chunk := range a.listener.SampleChunk {
+		for chunk := range listener.SampleChunk {
+			if a.receiverSession.Load() != sessionID {
+				return
+			}
 			if !a.autoReceive || a.isTransmitting {
-				// If we abort/stop RX, reset state so we don't get stuck halfway
 				demod.State = modem.StateIdle
 				continue
 			}
 
-			var sumSquares float64
-			for _, sample := range chunk {
-				val := float64(sample) / 32768.0
-				sumSquares += val * val
-			}
-			rms := math.Sqrt(sumSquares / float64(len(chunk)))
-
-			if rms > 0.005 {
-				freq := calculateFrequency(chunk, 48000.0)
-				durationMs := (float64(len(chunk)) / 48000.0) * 1000.0
-
-				// FEED THE BEAST! Pass frequency and duration into the state machine
-				demod.ProcessFrequency(freq, durationMs)
-
-				logThrottle++
-				if logThrottle%15 == 0 {
-					log.Printf("RX Audio Detected - Frequency: %.0f Hz (Vol: %.3f)", freq, rms)
-				}
-			} else {
-				logThrottle = 0
-			}
+			// Feed the raw audio directly into the DSP engine!
+			demod.ProcessSamples(chunk)
 		}
 	}()
 }
@@ -350,14 +362,12 @@ func (a *AppUI) buildTxDisplay() fyne.CanvasObject {
 }
 
 func (a *AppUI) buildRxDisplay() fyne.CanvasObject {
-	text := canvas.NewText("Awaiting Handshake...", color.Gray{Y: 150})
-	text.Alignment = fyne.TextAlignCenter
+	a.rxOverlayText = canvas.NewText("Awaiting Handshake...", color.Gray{Y: 150})
+	a.rxOverlayText.Alignment = fyne.TextAlignCenter
 
-	// Stack the background, the actual image stream, and the overlay text
-	stack := container.NewStack(canvas.NewRectangle(color.Black), a.rxBgImage, text)
+	stack := container.NewStack(canvas.NewRectangle(color.Black), a.rxBgImage, a.rxOverlayText)
 
 	clickable := newClickableDisplay(stack, func(pe *fyne.PointEvent) {
-		// Dynamic menu labels based on state
 		receiveLabel := "Disable Auto-Receive"
 		if !a.autoReceive {
 			receiveLabel = "Enable Auto-Receive"
@@ -370,19 +380,13 @@ func (a *AppUI) buildRxDisplay() fyne.CanvasObject {
 
 		menu := fyne.NewMenu("",
 			fyne.NewMenuItem("Clear RX Display", func() {
-				a.rxFinalImage = nil
-				blank := image.NewRGBA(image.Rect(0, 0, 320, 256))
-				draw.Draw(blank, blank.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
-				a.rxBgImage.Image = blank
+				draw.Draw(a.rxFinalImage, a.rxFinalImage.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
 				a.rxBgImage.Refresh()
-				text.Show() // Bring back the "Awaiting Handshake" text
+				a.rxOverlayText.Color = color.Gray{Y: 150} // Bring text back
+				a.rxOverlayText.Refresh()
 			}),
 			fyne.NewMenuItemSeparator(),
 			fyne.NewMenuItem("Save Received Image As...", func() {
-				if a.rxFinalImage == nil {
-					dialog.ShowInformation("No Image", "No completed image to save yet.", a.mainWindow)
-					return
-				}
 				defaultName := fmt.Sprintf("rx_%s.png", time.Now().Format("20060102_150405"))
 				fd := dialog.NewFileSave(func(w fyne.URIWriteCloser, e error) {
 					if e != nil || w == nil {
@@ -717,7 +721,6 @@ func (a *AppUI) showSettingsDialog() {
 	cwWPMEntry := widget.NewEntry()
 	cwWPMEntry.SetText(fmt.Sprintf("%d", a.cwIdWPM))
 
-	// NEW: RX Device Selection
 	devices, _ := audio.GetInputDevices()
 	deviceOpts := append([]string{"Default"}, devices...)
 	rxDeviceSelect := widget.NewSelect(deviceOpts, nil)
@@ -829,7 +832,6 @@ func (a *AppUI) showSettingsDialog() {
 				a.cwIdWPM = wpm
 			}
 
-			// NEW: Save and restart RX if device changed
 			if a.rxDevice != rxDeviceSelect.Selected {
 				conf.RXDevice = rxDeviceSelect.Selected
 				a.rxDevice = rxDeviceSelect.Selected
@@ -919,9 +921,10 @@ func (a *AppUI) toggleTransmitState() {
 	// Run DSP and Audio in background
 	go func() {
 		defer func() {
-			a.resetUIState()
-			a.loadBackground(a.currentBgID)
-			a.queueList.Refresh()
+			a.runOnUIAndWait(func() {
+				a.resetUIState()
+				a.queueList.Refresh()
+			})
 		}()
 
 		log.Println("Encoding Martin 1 audio...")
@@ -977,16 +980,13 @@ func (a *AppUI) toggleTransmitState() {
 func (a *AppUI) resetUIState() {
 	a.isTransmitting = false
 
-	// 1. Update button and explicitly queue a thread-safe refresh
 	a.transmitBtn.SetText("TRANSMIT")
 	a.transmitBtn.Importance = widget.HighImportance
-	a.transmitBtn.Refresh() // CRITICAL: Required when mutating Importance directly
+	a.transmitBtn.Refresh()
 
-	// 2. Re-enable inputs
 	a.remoteStationEntry.Enable()
 	a.messageEditor.Enable()
 
-	// 3. Update the image canvas
 	a.updatePreview()
 }
 
@@ -1128,7 +1128,7 @@ func (a *AppUI) Start() {
 
 	controls := container.NewGridWrap(fyne.NewSize(300, 600), a.buildControlPanel())
 	mainSplit := container.NewHSplit(leftSide, controls)
-	mainSplit.SetOffset(1.0)
+	mainSplit.SetOffset(0.75)
 
 	a.mainWindow.SetContent(mainSplit)
 	a.mainWindow.Resize(fyne.NewSize(1200, 800))

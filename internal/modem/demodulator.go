@@ -2,6 +2,8 @@ package modem
 
 import (
 	"image"
+	"image/color"
+	"image/draw"
 	"log"
 )
 
@@ -9,21 +11,23 @@ type RxState int
 
 const (
 	StateIdle RxState = iota
-	StateLeader
-	StateVIS
-	StateSync
+	StateSyncHunted
 	StateVideo
 )
 
 type Demodulator struct {
 	State       RxState
 	SampleRate  float64
-	CurrentMode string
-
-	// Canvas for drawing the incoming image
 	OutputImage *image.RGBA
-	CurrentX    int
 	CurrentY    int
+
+	buffer      []int16
+	inSync      bool
+	leaderCount int
+
+	// Callbacks to update the Fyne UI
+	OnStart    func()
+	OnLineDone func()
 }
 
 func NewDemodulator(sampleRate float64) *Demodulator {
@@ -33,40 +37,157 @@ func NewDemodulator(sampleRate float64) *Demodulator {
 	}
 }
 
-// ProcessFrequency is called hundreds of times a second with the incoming microphone pitch
-func (d *Demodulator) ProcessFrequency(freq float64, durationMs float64) {
-	switch d.State {
-
-	case StateIdle:
-		// 1. Hunt for the 1900Hz Leader Tone (give or take 50Hz for background noise)
-		if freq > 1850 && freq < 1950 {
-			log.Println("DSP: 1900Hz Leader Tone detected! Waking up...")
-			d.State = StateLeader
+// measureFreq uses fractional zero-crossings for extreme sub-sample accuracy
+func measureFreq(samples []int16, sampleRate float64) float64 {
+	var crossings []float64
+	for i := 1; i < len(samples); i++ {
+		v1 := float64(samples[i-1])
+		v2 := float64(samples[i])
+		if (v1 <= 0 && v2 > 0) || (v1 > 0 && v2 <= 0) {
+			// Find the exact fractional point the wave crossed zero
+			fraction := v1 / (v1 - v2)
+			crossings = append(crossings, float64(i-1)+fraction)
 		}
+	}
+	if len(crossings) < 2 {
+		return 0
+	}
+	// Average the distance between crossings to find the period length
+	avgPeriod := (crossings[len(crossings)-1] - crossings[0]) / float64(len(crossings)-1)
+	return (sampleRate / avgPeriod) / 2.0 // Divide by 2 because crossings are half-waves
+}
 
-	case StateLeader:
-		// 2. Wait for the tone to drop to 1200Hz (The VIS Start Bit)
-		if freq > 1150 && freq < 1250 {
-			log.Println("DSP: 1200Hz Start Bit detected! Reading VIS...")
-			d.State = StateVIS
+// ProcessSamples streams raw audio into the state machine
+func (d *Demodulator) ProcessSamples(chunk []int16) {
+	d.buffer = append(d.buffer, chunk...)
+
+	for {
+		switch d.State {
+		case StateIdle:
+			// Wait until we have at least 10ms of audio (480 samples at 48kHz)
+			if len(d.buffer) < 480 {
+				return
+			}
+			// Look for the 1900Hz Leader Tone in a 10ms window
+			freq := measureFreq(d.buffer[:480], d.SampleRate)
+			if freq > 1800 && freq < 2000 {
+				d.leaderCount++
+				if d.leaderCount > 10 { // Needs to hear it consistently for a moment
+					log.Println("DSP: 1900Hz Leader Detected! Handshake complete. Waiting for Line 0 Sync...")
+					d.State = StateSyncHunted
+
+					// Safely clear the permanent canvas buffer
+					if d.OutputImage != nil {
+						draw.Draw(d.OutputImage, d.OutputImage.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
+					}
+
+					d.CurrentY = 0
+					if d.OnStart != nil {
+						d.OnStart()
+					}
+				}
+			} else {
+				d.leaderCount = 0
+			}
+			d.buffer = d.buffer[240:] // Slide window by 5ms
+
+		case StateSyncHunted:
+			if len(d.buffer) < 48 {
+				return
+			}
+			freq := measureFreq(d.buffer[:48], d.SampleRate)
+			if freq > 1100 && freq < 1300 {
+				d.inSync = true
+			} else if d.inSync && freq > 1400 {
+				// The sync pulse just ended and jumped to 1500Hz (Porch).
+				// We are perfectly locked onto the start of a new line!
+				d.inSync = false
+				d.State = StateVideo
+			}
+			// Slide the hunt window forward by 10 samples (~0.2ms) for high precision
+			d.buffer = d.buffer[10:]
+
+		case StateVideo:
+			// Total Martin 1 line duration is 441.584ms = ~21196 samples at 48kHz
+			lineSamples := int((441.584 / 1000.0) * d.SampleRate)
+
+			// Wait until we have the entire line, plus 64 samples of padding for the sliding window
+			if len(d.buffer) < lineSamples+64 {
+				return
+			}
+
+			// Map the frequencies to colors!
+			d.decodeLine(d.buffer[:lineSamples+64])
+
+			if d.OnLineDone != nil {
+				d.OnLineDone()
+			}
+
+			d.buffer = d.buffer[lineSamples:] // Discard the consumed line
+			d.CurrentY++
+
+			if d.CurrentY >= 256 {
+				log.Println("DSP: Image Complete!")
+				d.State = StateIdle
+				d.leaderCount = 0
+			} else {
+				d.State = StateSyncHunted // Hunt for the next line's sync pulse
+			}
 		}
+	}
+}
 
-	case StateVIS:
-		// 3. Decode the 1100/1300Hz bits here (Placeholder)
-		log.Println("DSP: VIS decoded as Martin 1. Preparing canvas...")
-		d.OutputImage = image.NewRGBA(image.Rect(0, 0, 320, 256))
-		d.State = StateSync
+// decodeLine slices the audio buffer into Green, Blue, and Red pixels
+func (d *Demodulator) decodeLine(lineData []int16) {
+	msToSamples := func(ms float64) float64 { return (ms / 1000.0) * d.SampleRate }
 
-	case StateSync:
-		// 4. Wait for 1200Hz Sync pulse to start a new line
-		if freq > 1150 && freq < 1250 {
-			d.CurrentX = 0
-			d.State = StateVideo
+	porchSamples := msToSamples(0.572)
+	colorSamples := msToSamples(146.432)
+	sepSamples := msToSamples(0.572)
+	pixelSamples := colorSamples / 320.0
+
+	// Helper to map 1500-2300Hz to 0-255 color values
+	mapColor := func(f float64) uint8 {
+		if f < 1500 {
+			return 0
 		}
+		if f > 2300 {
+			return 255
+		}
+		return uint8(((f - 1500) / 800.0) * 255.0)
+	}
 
-	case StateVideo:
-		// 5. Map 1500-2300Hz to colors and draw pixels! (Placeholder)
-		// If x >= 320, d.CurrentY++ and d.State = StateSync
-		// If y >= 256, Image Complete! d.State = StateIdle
+	// Read a sliding 64-sample window centered exactly on the pixel to get a clean frequency
+	getFreq := func(center float64) float64 {
+		start := int(center) - 32
+		end := int(center) + 32
+		if start < 0 {
+			start = 0
+		}
+		if end > len(lineData) {
+			end = len(lineData)
+		}
+		return measureFreq(lineData[start:end], d.SampleRate)
+	}
+
+	for x := 0; x < 320; x++ {
+		// Martin 1 Order: Green -> Blue -> Red
+		gCenter := porchSamples + float64(x)*pixelSamples + (pixelSamples / 2)
+		gFreq := getFreq(gCenter)
+
+		bCenter := porchSamples + colorSamples + sepSamples + float64(x)*pixelSamples + (pixelSamples / 2)
+		bFreq := getFreq(bCenter)
+
+		rCenter := porchSamples + (colorSamples * 2) + (sepSamples * 2) + float64(x)*pixelSamples + (pixelSamples / 2)
+		rFreq := getFreq(rCenter)
+
+		if d.OutputImage != nil {
+			d.OutputImage.Set(x, d.CurrentY, color.RGBA{
+				R: mapColor(rFreq),
+				G: mapColor(gFreq),
+				B: mapColor(bFreq),
+				A: 255,
+			})
+		}
 	}
 }

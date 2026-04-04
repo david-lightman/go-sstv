@@ -1,7 +1,6 @@
 package audio
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"sync"
@@ -45,26 +44,23 @@ func NewPlayer() (*Player, error) {
 
 // Play blocks until the audio finishes, or until the abort channel is triggered.
 func (p *Player) Play(pcmData io.Reader, abortChan chan bool) error {
-	b, err := io.ReadAll(pcmData)
-	if err != nil {
-		return err
-	}
-
-	player := p.context.NewPlayer(bytes.NewReader(b))
+	player := p.context.NewPlayer(pcmData)
 	player.Play()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
 
-	// Wait for playback to finish or for an abort signal
-	for player.IsPlaying() {
+	for {
 		select {
 		case <-abortChan:
-			player.Pause() // Oto's way of stopping playback mid-stream
-			player.Close()
+			player.Pause()
 			return fmt.Errorf("playback aborted by user")
-		default:
-			time.Sleep(50 * time.Millisecond)
+		case <-ticker.C:
+			if err := player.Err(); err != nil {
+				return err
+			}
+			if !player.IsPlaying() && player.BufferedSize() == 0 {
+				return nil
+			}
 		}
 	}
-
-	player.Close()
-	return nil
 }
