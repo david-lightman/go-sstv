@@ -131,7 +131,11 @@ type AppUI struct {
 	templateSelect     *widget.Select
 	messageEditor      *widget.Entry
 	transmitBtn        *widget.Button
+	bottomTabs         *container.AppTabs
 	galleryWrap        *fyne.Container
+	rxHistoryWrap      *fyne.Container
+	rxHistoryHost      *fyne.Container
+	bottomAreaHost     *fyne.Container
 	queueList          *widget.List
 	logPanel           *widget.Card
 
@@ -161,6 +165,15 @@ func newBlankRGBA(width, height int) *image.RGBA {
 	return img
 }
 
+func cloneRGBA(src *image.RGBA) *image.RGBA {
+	if src == nil {
+		return nil
+	}
+	copyImg := image.NewRGBA(src.Bounds())
+	draw.Draw(copyImg, copyImg.Bounds(), src, src.Bounds().Min, draw.Src)
+	return copyImg
+}
+
 func NewAppUI(controller *workflow.Controller) *AppUI {
 	a := app.NewWithID("com.example.gosstv")
 	w := a.NewWindow("Go-SSTV Workspace")
@@ -188,6 +201,8 @@ func NewAppUI(controller *workflow.Controller) *AppUI {
 		remoteStationEntry: widget.NewEntry(),
 		messageEditor:      widget.NewMultiLineEntry(),
 		galleryWrap:        container.NewHBox(),
+		rxHistoryWrap:      container.NewHBox(),
+		rxHistoryHost:      container.NewMax(),
 		galleryPaths:       make(map[string]string),
 		currentBgID:        "background_dark",
 		textColor:          color.White,
@@ -277,6 +292,17 @@ func (a *AppUI) refreshRxPreview() {
 	a.rxBgImage.Refresh()
 }
 
+func (a *AppUI) showRxOverlay(text string) {
+	a.rxOverlayText.Text = text
+	a.rxOverlayText.Color = color.Gray{Y: 150}
+	a.rxOverlayText.Refresh()
+}
+
+func (a *AppUI) hideRxOverlay() {
+	a.rxOverlayText.Color = color.Transparent
+	a.rxOverlayText.Refresh()
+}
+
 func (a *AppUI) clearRxImages() {
 	a.rxImageMu.Lock()
 	defer a.rxImageMu.Unlock()
@@ -287,6 +313,92 @@ func (a *AppUI) clearRxImages() {
 	if a.rxFinalImage != nil {
 		draw.Draw(a.rxFinalImage, a.rxFinalImage.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
 	}
+}
+
+func (a *AppUI) snapshotRxDisplayImage() *image.RGBA {
+	a.rxImageMu.RLock()
+	defer a.rxImageMu.RUnlock()
+	return cloneRGBA(a.rxFinalImage)
+}
+
+func (a *AppUI) loadRxSnapshot(img *image.RGBA) {
+	if img == nil {
+		return
+	}
+
+	a.rxImageMu.Lock()
+	defer a.rxImageMu.Unlock()
+
+	draw.Draw(a.rxRawImage, a.rxRawImage.Bounds(), img, img.Bounds().Min, draw.Src)
+	draw.Draw(a.rxFinalImage, a.rxFinalImage.Bounds(), img, img.Bounds().Min, draw.Src)
+	if a.rxOverlayText != nil {
+		a.hideRxOverlay()
+	}
+	a.rxBgImage.Refresh()
+}
+
+func (a *AppUI) saveImageAs(img image.Image, prefix string) {
+	defaultName := fmt.Sprintf("%s_%s.png", prefix, time.Now().Format("20060102_150405"))
+	fd := dialog.NewFileSave(func(w fyne.URIWriteCloser, e error) {
+		if e != nil || w == nil {
+			return
+		}
+		defer w.Close()
+		png.Encode(w, img)
+	}, a.mainWindow)
+	fd.SetFileName(defaultName)
+	fd.Show()
+}
+
+func (a *AppUI) buildRxHistoryPanel() fyne.CanvasObject {
+	if len(a.rxHistoryWrap.Objects) == 0 {
+		return widget.NewCard("RX Gallery", "Completed receives for this session", container.NewCenter(widget.NewLabel("No completed receives yet.")))
+	}
+
+	scrollArea := container.NewHScroll(a.rxHistoryWrap)
+	return widget.NewCard("RX Gallery", "Completed receives for this session", scrollArea)
+}
+
+func (a *AppUI) refreshRxHistoryPanel() {
+	if a.rxHistoryHost == nil {
+		return
+	}
+	a.rxHistoryHost.Objects = []fyne.CanvasObject{a.buildRxHistoryPanel()}
+	a.rxHistoryHost.Refresh()
+}
+
+func (a *AppUI) addRxHistoryItem(img *image.RGBA) {
+	if img == nil {
+		return
+	}
+
+	snapshot := cloneRGBA(img)
+	thumb := canvas.NewImageFromImage(snapshot)
+	thumb.FillMode = canvas.ImageFillContain
+	bgRect := canvas.NewRectangle(color.RGBA{30, 30, 30, 255})
+
+	var sizedCard *fyne.Container
+	itemWidget := newClickableGalleryItem(thumb,
+		func() { a.loadRxSnapshot(snapshot) },
+		func(pe *fyne.PointEvent) {
+			menu := fyne.NewMenu("",
+				fyne.NewMenuItem("Load in RX Display", func() { a.loadRxSnapshot(snapshot) }),
+				fyne.NewMenuItem("Save Image As...", func() { a.saveImageAs(snapshot, "rx") }),
+				fyne.NewMenuItemSeparator(),
+				fyne.NewMenuItem("Remove from History", func() {
+					a.rxHistoryWrap.Remove(sizedCard)
+					a.rxHistoryWrap.Refresh()
+					a.refreshRxHistoryPanel()
+				}),
+			)
+			widget.ShowPopUpMenuAtPosition(menu, a.mainWindow.Canvas(), pe.AbsolutePosition)
+		})
+
+	card := container.NewStack(bgRect, itemWidget)
+	sizedCard = container.NewGridWrap(fyne.NewSize(120, 96), card)
+	a.rxHistoryWrap.Objects = append([]fyne.CanvasObject{sizedCard}, a.rxHistoryWrap.Objects...)
+	a.rxHistoryWrap.Refresh()
+	a.refreshRxHistoryPanel()
 }
 
 func (a *AppUI) saveRxAdjustmentConfig() {
@@ -301,17 +413,29 @@ func (a *AppUI) saveRxAdjustmentConfig() {
 	}
 }
 
-func (a *AppUI) showRxAdjustmentDialog() {
-	originalPhase := a.rxPhase
-	originalSkew := a.rxSkew
+func buildToolSection(title, subtitle string, content fyne.CanvasObject) fyne.CanvasObject {
+	titleText := canvas.NewText(title, color.White)
+	titleText.TextStyle = fyne.TextStyle{Bold: true}
+	titleText.TextSize = 16
 
+	subtitleText := canvas.NewText(subtitle, color.Gray{Y: 165})
+	subtitleText.TextSize = 11
+
+	return container.NewVBox(
+		titleText,
+		subtitleText,
+		content,
+		widget.NewSeparator(),
+	)
+}
+
+func (a *AppUI) buildRxToolsCard() fyne.CanvasObject {
 	phaseValue := widget.NewLabel("")
 	skewValue := widget.NewLabel("")
 
-	updatePreview := func() {
+	updateLabels := func() {
 		phaseValue.SetText(fmt.Sprintf("%d px", a.rxPhase))
 		skewValue.SetText(fmt.Sprintf("%.0f px", a.rxSkew))
-		a.refreshRxPreview()
 	}
 
 	phaseSlider := widget.NewSlider(-160, 160)
@@ -319,7 +443,12 @@ func (a *AppUI) showRxAdjustmentDialog() {
 	phaseSlider.SetValue(float64(a.rxPhase))
 	phaseSlider.OnChanged = func(v float64) {
 		a.rxPhase = int(math.Round(v))
-		updatePreview()
+		updateLabels()
+		a.refreshRxPreview()
+	}
+	phaseSlider.OnChangeEnded = func(v float64) {
+		a.rxPhase = int(math.Round(v))
+		a.saveRxAdjustmentConfig()
 	}
 
 	skewSlider := widget.NewSlider(-160, 160)
@@ -327,16 +456,27 @@ func (a *AppUI) showRxAdjustmentDialog() {
 	skewSlider.SetValue(a.rxSkew)
 	skewSlider.OnChanged = func(v float64) {
 		a.rxSkew = math.Round(v)
-		updatePreview()
+		updateLabels()
+		a.refreshRxPreview()
+	}
+	skewSlider.OnChangeEnded = func(v float64) {
+		a.rxSkew = math.Round(v)
+		a.saveRxAdjustmentConfig()
 	}
 
-	resetBtn := widget.NewButton("Reset", func() {
+	resetBtn := widget.NewButton("Reset RX Correction", func() {
 		phaseSlider.SetValue(0)
 		skewSlider.SetValue(0)
+		a.rxPhase = 0
+		a.rxSkew = 0
+		updateLabels()
+		a.refreshRxPreview()
+		a.saveRxAdjustmentConfig()
 	})
 
+	updateLabels()
+
 	content := container.NewVBox(
-		widget.NewLabel("Phase shifts every RX line equally. Skew adds a gradual line-by-line drift from top to bottom."),
 		widget.NewLabel("Phase"),
 		container.NewBorder(nil, nil, nil, phaseValue, phaseSlider),
 		widget.NewLabel("Skew"),
@@ -344,17 +484,7 @@ func (a *AppUI) showRxAdjustmentDialog() {
 		resetBtn,
 	)
 
-	updatePreview()
-
-	dialog.ShowCustomConfirm("RX Image Adjustment", "Save", "Cancel", content, func(save bool) {
-		if !save {
-			a.rxPhase = originalPhase
-			a.rxSkew = originalSkew
-			a.refreshRxPreview()
-			return
-		}
-		a.saveRxAdjustmentConfig()
-	}, a.mainWindow)
+	return buildToolSection("Receiver", "Live correction", content)
 }
 
 func (a *AppUI) initReceiver() {
@@ -401,8 +531,7 @@ func (a *AppUI) initReceiver() {
 		}
 		a.runOnUI(func() {
 			a.clearRxImages()
-			a.rxOverlayText.Color = color.Transparent
-			a.rxOverlayText.Refresh()
+			a.hideRxOverlay()
 			a.rxBgImage.Refresh()
 		})
 	}
@@ -416,13 +545,34 @@ func (a *AppUI) initReceiver() {
 		})
 	}
 
+	demod.OnComplete = func() {
+		if a.receiverSession.Load() != sessionID {
+			return
+		}
+		a.runOnUI(func() {
+			a.refreshRxPreview()
+			a.addRxHistoryItem(a.snapshotRxDisplayImage())
+		})
+	}
+
+	demod.OnAbort = func(reason string) {
+		if a.receiverSession.Load() != sessionID {
+			return
+		}
+		a.runOnUI(func() {
+			a.clearRxImages()
+			a.rxBgImage.Refresh()
+			a.showRxOverlay("Awaiting Handshake...")
+		})
+	}
+
 	go func() {
 		for chunk := range listener.SampleChunk {
 			if a.receiverSession.Load() != sessionID {
 				return
 			}
 			if !a.autoReceive || a.isTransmitting {
-				demod.State = modem.StateIdle
+				demod.Reset()
 				continue
 			}
 
@@ -524,16 +674,7 @@ func (a *AppUI) buildRxDisplay() fyne.CanvasObject {
 			}),
 			fyne.NewMenuItemSeparator(),
 			fyne.NewMenuItem("Save Received Image As...", func() {
-				defaultName := fmt.Sprintf("rx_%s.png", time.Now().Format("20060102_150405"))
-				fd := dialog.NewFileSave(func(w fyne.URIWriteCloser, e error) {
-					if e != nil || w == nil {
-						return
-					}
-					defer w.Close()
-					png.Encode(w, a.rxFinalImage)
-				}, a.mainWindow)
-				fd.SetFileName(defaultName)
-				fd.Show()
+				a.saveImageAs(a.rxFinalImage, "rx")
 			}),
 			fyne.NewMenuItemSeparator(),
 			fyne.NewMenuItem(receiveLabel, func() {
@@ -541,10 +682,6 @@ func (a *AppUI) buildRxDisplay() fyne.CanvasObject {
 			}),
 			fyne.NewMenuItem(muteLabel, func() {
 				a.muteRxAudio = !a.muteRxAudio
-			}),
-			fyne.NewMenuItemSeparator(),
-			fyne.NewMenuItem("Adjust RX Image...", func() {
-				a.showRxAdjustmentDialog()
 			}),
 		)
 		widget.ShowPopUpMenuAtPosition(menu, a.mainWindow.Canvas(), pe.AbsolutePosition)
@@ -723,7 +860,31 @@ func (a *AppUI) buildGallery() fyne.CanvasObject {
 		)
 		widget.ShowPopUpMenuAtPosition(menu, a.mainWindow.Canvas(), pe.AbsolutePosition)
 	})
-	return widget.NewCard("Image Gallery", "Drag & Drop files, or Right-Click to load", clickableArea)
+	return widget.NewCard("TX Gallery", "Drag & Drop files, or Right-Click to load", clickableArea)
+}
+
+func (a *AppUI) buildBottomAreaContent() fyne.CanvasObject {
+	items := []*container.TabItem{
+		container.NewTabItem("TX Gallery", a.buildGallery()),
+		container.NewTabItem("RX Gallery", a.rxHistoryHost),
+	}
+	if a.showSystemLog {
+		items = append(items, container.NewTabItem("System Log", a.logPanel))
+	}
+
+	tabs := container.NewAppTabs(items...)
+	tabs.SetTabLocation(container.TabLocationTop)
+	a.bottomTabs = tabs
+	return tabs
+}
+
+func (a *AppUI) refreshBottomArea() {
+	if a.bottomAreaHost == nil {
+		return
+	}
+	a.refreshRxHistoryPanel()
+	a.bottomAreaHost.Objects = []fyne.CanvasObject{a.buildBottomAreaContent()}
+	a.bottomAreaHost.Refresh()
 }
 
 // --- HOTKEYS ---
@@ -1005,11 +1166,7 @@ func (a *AppUI) showSettingsDialog() {
 			a.textBgBox = bgCheck.Checked
 			a.textPosition = posSelect.Selected
 
-			if a.showSystemLog {
-				a.logPanel.Show()
-			} else {
-				a.logPanel.Hide()
-			}
+			a.refreshBottomArea()
 			a.updatePreview()
 		}
 	}, a.mainWindow)
@@ -1136,10 +1293,12 @@ func (a *AppUI) buildControlPanel() fyne.CanvasObject {
 
 	settingsBtn := widget.NewButtonWithIcon("", theme.SettingsIcon(), a.showSettingsDialog)
 
-	actionCard := widget.NewCard("Transmitter", "Mode & Output", container.NewVBox(
+	actionCard := buildToolSection("Transmitter", "Mode & Output", container.NewVBox(
 		container.NewBorder(nil, nil, nil, settingsBtn, a.modeSelect),
 		a.transmitBtn,
 	))
+
+	rxToolsCard := a.buildRxToolsCard()
 
 	a.remoteStationEntry.SetPlaceHolder("Remote Station ($RSTATION)")
 	a.remoteStationEntry.OnChanged = func(val string) { a.controller.SetVariable("RSTATION", val); a.updatePreview() }
@@ -1148,7 +1307,7 @@ func (a *AppUI) buildControlPanel() fyne.CanvasObject {
 	a.signalReportEntry.SetPlaceHolder("Report Text ($RPT)")
 	a.signalReportEntry.OnChanged = func(val string) { a.controller.SetVariable("RPT", val); a.updatePreview() }
 
-	qsoCard := widget.NewCard("QSO Data", "Current Contact", container.NewVBox(a.remoteStationEntry, a.signalReportEntry))
+	qsoCard := buildToolSection("QSO Data", "Current Contact", container.NewVBox(a.remoteStationEntry, a.signalReportEntry))
 
 	a.messageEditor.SetPlaceHolder("Type message here...")
 	a.messageEditor.OnChanged = func(val string) { a.updatePreview() }
@@ -1189,12 +1348,13 @@ func (a *AppUI) buildControlPanel() fyne.CanvasObject {
 		}, a.mainWindow)
 	})
 
-	msgCard := widget.NewCard("Message", "Template Editor", container.NewVBox(
+	msgCard := buildToolSection("Message", "Template Editor", container.NewVBox(
 		container.NewBorder(nil, nil, nil, container.NewHBox(saveTmplBtn, deleteTmplBtn), a.templateSelect),
 		a.messageEditor,
 	))
 
-	return container.NewVScroll(container.NewVBox(actionCard, qsoCard, msgCard))
+	controls := container.NewVBox(actionCard, qsoCard, msgCard, rxToolsCard)
+	return container.NewVScroll(container.NewPadded(controls))
 }
 
 func (a *AppUI) Start() {
@@ -1252,20 +1412,17 @@ func (a *AppUI) Start() {
 	})
 
 	a.logPanel = widget.NewCard("System Log", "Session History", container.NewVScroll(a.queueList))
-	if !a.showSystemLog {
-		a.logPanel.Hide()
-	}
+	a.refreshRxHistoryPanel()
 
 	displays := container.NewHSplit(a.buildTxDisplay(), a.buildRxDisplay())
 	displays.SetOffset(0.5)
 
-	bottomArea := container.NewHSplit(a.buildGallery(), a.logPanel)
-	bottomArea.SetOffset(0.75)
+	a.bottomAreaHost = container.NewMax(a.buildBottomAreaContent())
 
-	leftSide := container.NewVSplit(displays, bottomArea)
+	leftSide := container.NewVSplit(displays, a.bottomAreaHost)
 	leftSide.SetOffset(0.7)
 
-	controls := container.NewGridWrap(fyne.NewSize(300, 600), a.buildControlPanel())
+	controls := container.NewMax(a.buildControlPanel())
 	mainSplit := container.NewHSplit(leftSide, controls)
 	mainSplit.SetOffset(0.75)
 

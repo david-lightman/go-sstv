@@ -8,6 +8,17 @@ import (
 	"sync"
 )
 
+const (
+	leaderWindowSamples       = 480
+	leaderSlideSamples        = 240
+	syncWindowSamples         = 48
+	syncSlideSamples          = 10
+	imageHeight               = 256
+	signalPresenceThreshold   = 256
+	syncLossTimeoutSeconds    = 1.0
+	silenceLossTimeoutSeconds = 1.2
+)
+
 type RxState int
 
 const (
@@ -23,13 +34,18 @@ type Demodulator struct {
 	ImageMu     *sync.RWMutex
 	CurrentY    int
 
-	buffer      []int16
-	inSync      bool
-	leaderCount int
+	buffer          []int16
+	inSync          bool
+	leaderCount     int
+	activeDecode    bool
+	syncLossSamples int
+	silentSamples   int
 
 	// Callbacks to update the Fyne UI
 	OnStart    func()
 	OnLineDone func()
+	OnComplete func()
+	OnAbort    func(string)
 }
 
 func NewDemodulator(sampleRate float64) *Demodulator {
@@ -48,6 +64,90 @@ func (d *Demodulator) lockImage() {
 func (d *Demodulator) unlockImage() {
 	if d.ImageMu != nil {
 		d.ImageMu.Unlock()
+	}
+}
+
+func (d *Demodulator) syncLossTimeoutSamples() int {
+	return int(d.SampleRate * syncLossTimeoutSeconds)
+}
+
+func (d *Demodulator) silenceTimeoutSamples() int {
+	return int(d.SampleRate * silenceLossTimeoutSeconds)
+}
+
+func (d *Demodulator) clearOutputImage() {
+	if d.OutputImage == nil {
+		return
+	}
+	d.lockImage()
+	draw.Draw(d.OutputImage, d.OutputImage.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
+	d.unlockImage()
+}
+
+func (d *Demodulator) beginReceive() {
+	log.Println("DSP: 1900Hz Leader Detected! Handshake complete. Waiting for Line 0 Sync...")
+	d.State = StateSyncHunted
+	d.CurrentY = 0
+	d.activeDecode = true
+	d.inSync = false
+	d.syncLossSamples = 0
+	d.silentSamples = 0
+	d.leaderCount = 0
+	d.clearOutputImage()
+	if d.OnStart != nil {
+		d.OnStart()
+	}
+}
+
+func (d *Demodulator) resetReceiveState() {
+	d.State = StateIdle
+	d.CurrentY = 0
+	d.buffer = nil
+	d.inSync = false
+	d.leaderCount = 0
+	d.activeDecode = false
+	d.syncLossSamples = 0
+	d.silentSamples = 0
+}
+
+func (d *Demodulator) finishReceive() {
+	if d.OnComplete != nil {
+		d.OnComplete()
+	}
+	d.resetReceiveState()
+}
+
+func (d *Demodulator) abortReceive(reason string) {
+	if d.activeDecode && d.OnAbort != nil {
+		d.OnAbort(reason)
+	}
+	d.resetReceiveState()
+}
+
+func (d *Demodulator) Reset() {
+	d.resetReceiveState()
+}
+
+func (d *Demodulator) trackSignalPresence(chunk []int16) {
+	if !d.activeDecode {
+		return
+	}
+
+	peak := 0
+	for _, sample := range chunk {
+		value := int(sample)
+		if value < 0 {
+			value = -value
+		}
+		if value > peak {
+			peak = value
+		}
+	}
+
+	if peak < signalPresenceThreshold {
+		d.silentSamples += len(chunk)
+	} else {
+		d.silentSamples = 0
 	}
 }
 
@@ -73,66 +173,67 @@ func measureFreq(samples []int16, sampleRate float64) float64 {
 
 // ProcessSamples streams raw audio into the state machine
 func (d *Demodulator) ProcessSamples(chunk []int16) {
+	if len(chunk) == 0 {
+		return
+	}
+
+	d.trackSignalPresence(chunk)
+	if d.activeDecode && d.silentSamples >= d.silenceTimeoutSamples() {
+		log.Println("DSP: Receive aborted due to signal loss.")
+		d.abortReceive("signal lost")
+		return
+	}
+
 	d.buffer = append(d.buffer, chunk...)
 
 	for {
 		switch d.State {
 		case StateIdle:
-			// Wait until we have at least 10ms of audio (480 samples at 48kHz)
-			if len(d.buffer) < 480 {
+			if len(d.buffer) < leaderWindowSamples {
 				return
 			}
-			// Look for the 1900Hz Leader Tone in a 10ms window
-			freq := measureFreq(d.buffer[:480], d.SampleRate)
+			freq := measureFreq(d.buffer[:leaderWindowSamples], d.SampleRate)
 			if freq > 1800 && freq < 2000 {
 				d.leaderCount++
-				if d.leaderCount > 10 { // Needs to hear it consistently for a moment
-					log.Println("DSP: 1900Hz Leader Detected! Handshake complete. Waiting for Line 0 Sync...")
-					d.State = StateSyncHunted
-
-					// Safely clear the permanent canvas buffer
-					if d.OutputImage != nil {
-						d.lockImage()
-						draw.Draw(d.OutputImage, d.OutputImage.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
-						d.unlockImage()
-					}
-
-					d.CurrentY = 0
-					if d.OnStart != nil {
-						d.OnStart()
-					}
+				if d.leaderCount > 10 {
+					d.beginReceive()
 				}
 			} else {
 				d.leaderCount = 0
 			}
-			d.buffer = d.buffer[240:] // Slide window by 5ms
+			d.buffer = d.buffer[leaderSlideSamples:]
 
 		case StateSyncHunted:
-			if len(d.buffer) < 48 {
+			if len(d.buffer) < syncWindowSamples {
 				return
 			}
-			freq := measureFreq(d.buffer[:48], d.SampleRate)
+
+			if d.activeDecode && d.syncLossSamples >= d.syncLossTimeoutSamples() {
+				log.Println("DSP: Receive aborted due to sync timeout.")
+				d.abortReceive("sync lost")
+				return
+			}
+
+			freq := measureFreq(d.buffer[:syncWindowSamples], d.SampleRate)
 			if freq > 1100 && freq < 1300 {
 				d.inSync = true
+				d.syncLossSamples = 0
 			} else if d.inSync && freq > 1400 {
-				// The sync pulse just ended and jumped to 1500Hz (Porch).
-				// We are perfectly locked onto the start of a new line!
 				d.inSync = false
 				d.State = StateVideo
+				d.syncLossSamples = 0
+			} else if d.activeDecode {
+				d.syncLossSamples += syncSlideSamples
 			}
-			// Slide the hunt window forward by 10 samples (~0.2ms) for high precision
-			d.buffer = d.buffer[10:]
+			d.buffer = d.buffer[syncSlideSamples:]
 
 		case StateVideo:
-			// Total Martin 1 line duration is 441.584ms = ~21196 samples at 48kHz
 			lineSamples := int((441.584 / 1000.0) * d.SampleRate)
 
-			// Wait until we have the entire line, plus 64 samples of padding for the sliding window
 			if len(d.buffer) < lineSamples+64 {
 				return
 			}
 
-			// Map the frequencies to colors!
 			d.decodeLine(d.buffer[:lineSamples+64])
 
 			if d.OnLineDone != nil {
@@ -142,12 +243,13 @@ func (d *Demodulator) ProcessSamples(chunk []int16) {
 			d.buffer = d.buffer[lineSamples:] // Discard the consumed line
 			d.CurrentY++
 
-			if d.CurrentY >= 256 {
+			if d.CurrentY >= imageHeight {
 				log.Println("DSP: Image Complete!")
-				d.State = StateIdle
-				d.leaderCount = 0
+				d.finishReceive()
+				return
 			} else {
-				d.State = StateSyncHunted // Hunt for the next line's sync pulse
+				d.State = StateSyncHunted
+				d.syncLossSamples = 0
 			}
 		}
 	}
@@ -186,12 +288,12 @@ func (d *Demodulator) decodeLine(lineData []int16) {
 		return measureFreq(lineData[start:end], d.SampleRate)
 	}
 
-	for x := 0; x < 320; x++ {
-		if d.OutputImage != nil && x == 0 {
-			d.lockImage()
-			defer d.unlockImage()
-		}
+	if d.OutputImage != nil {
+		d.lockImage()
+		defer d.unlockImage()
+	}
 
+	for x := 0; x < 320; x++ {
 		// Martin 1 Order: Green -> Blue -> Red
 		gCenter := porchSamples + float64(x)*pixelSamples + (pixelSamples / 2)
 		gFreq := getFreq(gCenter)
