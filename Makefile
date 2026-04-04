@@ -2,7 +2,7 @@
 
 APP_NAME=go-sstv
 APP_ID=com.davidlightman.gosstv
-VERSION=0.1.2
+VERSION=0.2.1
 
 all: mac
 
