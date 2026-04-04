@@ -8,7 +8,10 @@ require (
 	golang.org/x/image v0.24.0
 )
 
-require github.com/ebitengine/purego v0.9.0 // indirect
+require (
+	github.com/ebitengine/purego v0.9.0 // indirect
+	github.com/gen2brain/malgo v0.11.24 // indirect
+)
 
 require (
 	fyne.io/fyne/v2 v2.6.0

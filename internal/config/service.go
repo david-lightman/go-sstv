@@ -27,6 +27,7 @@ type UserConfig struct {
 	CWIdEnabled   bool              `json:"cw_id_enabled"`
 	CWIdFreq      float64           `json:"cw_id_freq"`
 	CWIdWPM       int               `json:"cw_id_wpm"`
+	RXDevice      string            `json:"rx_device"`
 	GalleryImages map[string]string `json:"gallery_images"`
 }
 
@@ -72,6 +73,9 @@ func Load() (*UserConfig, error) {
 	}
 	if conf.CWIdWPM == 0 {
 		conf.CWIdWPM = 20
+	}
+	if conf.RXDevice == "" {
+		conf.RXDevice = "Default"
 	}
 
 	return &conf, err

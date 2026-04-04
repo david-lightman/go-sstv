@@ -8,6 +8,7 @@ import (
 	"image/png"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -108,9 +109,14 @@ type AppUI struct {
 
 	txBgImage    *canvas.Image
 	txFinalImage image.Image
+	rxBgImage    *canvas.Image
+	rxFinalImage image.Image
 
 	isTransmitting bool
 	abortTx        chan bool
+	autoReceive    bool
+	muteRxAudio    bool
+	listener       *audio.Listener
 
 	currentBgID  string
 	galleryPaths map[string]string
@@ -137,6 +143,7 @@ type AppUI struct {
 	cwIdEnabled bool
 	cwIdFreq    float64
 	cwIdWPM     int
+	rxDevice    string // NEW: Selected audio input device
 }
 
 func NewAppUI(controller *workflow.Controller) *AppUI {
@@ -151,11 +158,18 @@ func NewAppUI(controller *workflow.Controller) *AppUI {
 	bgImage := canvas.NewImageFromImage(blankImg)
 	bgImage.FillMode = canvas.ImageFillContain
 
+	// Setup RX Canvas
+	rxBlankImg := image.NewRGBA(image.Rect(0, 0, 320, 256))
+	draw.Draw(rxBlankImg, rxBlankImg.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
+	rxBgImage := canvas.NewImageFromImage(rxBlankImg)
+	rxBgImage.FillMode = canvas.ImageFillContain
+
 	ui := &AppUI{
 		controller:         controller,
 		app:                a,
 		mainWindow:         w,
 		txBgImage:          bgImage, // Pure WYSIWYG. No floating text containers.
+		rxBgImage:          rxBgImage,
 		remoteStationEntry: widget.NewEntry(),
 		messageEditor:      widget.NewMultiLineEntry(),
 		galleryWrap:        container.NewHBox(),
@@ -168,6 +182,8 @@ func NewAppUI(controller *workflow.Controller) *AppUI {
 		appTheme:           "OS",
 		showTxNotif:        true,
 		showSystemLog:      true,
+		autoReceive:        true,
+		muteRxAudio:        false,
 		abortTx:            make(chan bool, 1),
 	}
 
@@ -192,6 +208,79 @@ func (a *AppUI) applyTheme(themeName string) {
 	default:
 		a.app.Settings().SetTheme(theme.DefaultTheme())
 	}
+}
+
+// Helper function to calculate frequency by counting zero-crossings
+func calculateFrequency(samples []int16, sampleRate float64) float64 {
+	crossings := 0
+	for i := 1; i < len(samples); i++ {
+		// If the previous sample was negative/zero and current is positive (or vice versa)
+		if (samples[i-1] <= 0 && samples[i] > 0) || (samples[i-1] > 0 && samples[i] <= 0) {
+			crossings++
+		}
+	}
+	// Frequency = (Crossings / 2) / Duration
+	duration := float64(len(samples)) / sampleRate
+	return (float64(crossings) / 2.0) / duration
+}
+
+func (a *AppUI) initReceiver() {
+	if a.listener != nil {
+		a.listener.Stop()
+		a.listener.Close()
+	}
+
+	l, err := audio.NewListener(a.rxDevice)
+	if err != nil {
+		log.Printf("RX Error: Could not initialize microphone: %v", err)
+		a.controller.AddToQueue("RX Error: No microphone found")
+		return
+	}
+	a.listener = l
+
+	err = a.listener.Start()
+	if err != nil {
+		log.Printf("RX Error: Could not start microphone: %v", err)
+		return
+	}
+
+	log.Printf("RX Auto-Receive initialized. Listening to: %s\n", a.rxDevice)
+
+	// NEW: Initialize our Demodulator State Machine
+	demod := modem.NewDemodulator(48000.0)
+
+	go func() {
+		var logThrottle int
+		for chunk := range a.listener.SampleChunk {
+			if !a.autoReceive || a.isTransmitting {
+				// If we abort/stop RX, reset state so we don't get stuck halfway
+				demod.State = modem.StateIdle
+				continue
+			}
+
+			var sumSquares float64
+			for _, sample := range chunk {
+				val := float64(sample) / 32768.0
+				sumSquares += val * val
+			}
+			rms := math.Sqrt(sumSquares / float64(len(chunk)))
+
+			if rms > 0.005 {
+				freq := calculateFrequency(chunk, 48000.0)
+				durationMs := (float64(len(chunk)) / 48000.0) * 1000.0
+
+				// FEED THE BEAST! Pass frequency and duration into the state machine
+				demod.ProcessFrequency(freq, durationMs)
+
+				logThrottle++
+				if logThrottle%15 == 0 {
+					log.Printf("RX Audio Detected - Frequency: %.0f Hz (Vol: %.3f)", freq, rms)
+				}
+			} else {
+				logThrottle = 0
+			}
+		}
+	}()
 }
 
 // WYSIWYG Magic: Render the exact final image in real-time
@@ -263,8 +352,64 @@ func (a *AppUI) buildTxDisplay() fyne.CanvasObject {
 func (a *AppUI) buildRxDisplay() fyne.CanvasObject {
 	text := canvas.NewText("Awaiting Handshake...", color.Gray{Y: 150})
 	text.Alignment = fyne.TextAlignCenter
-	stack := container.NewStack(canvas.NewRectangle(color.Black), text)
-	return widget.NewCard("RX Display", "Auto-Receiver (Phase 2)", stack)
+
+	// Stack the background, the actual image stream, and the overlay text
+	stack := container.NewStack(canvas.NewRectangle(color.Black), a.rxBgImage, text)
+
+	clickable := newClickableDisplay(stack, func(pe *fyne.PointEvent) {
+		// Dynamic menu labels based on state
+		receiveLabel := "Disable Auto-Receive"
+		if !a.autoReceive {
+			receiveLabel = "Enable Auto-Receive"
+		}
+
+		muteLabel := "Mute RX Audio"
+		if a.muteRxAudio {
+			muteLabel = "Unmute RX Audio"
+		}
+
+		menu := fyne.NewMenu("",
+			fyne.NewMenuItem("Clear RX Display", func() {
+				a.rxFinalImage = nil
+				blank := image.NewRGBA(image.Rect(0, 0, 320, 256))
+				draw.Draw(blank, blank.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
+				a.rxBgImage.Image = blank
+				a.rxBgImage.Refresh()
+				text.Show() // Bring back the "Awaiting Handshake" text
+			}),
+			fyne.NewMenuItemSeparator(),
+			fyne.NewMenuItem("Save Received Image As...", func() {
+				if a.rxFinalImage == nil {
+					dialog.ShowInformation("No Image", "No completed image to save yet.", a.mainWindow)
+					return
+				}
+				defaultName := fmt.Sprintf("rx_%s.png", time.Now().Format("20060102_150405"))
+				fd := dialog.NewFileSave(func(w fyne.URIWriteCloser, e error) {
+					if e != nil || w == nil {
+						return
+					}
+					defer w.Close()
+					png.Encode(w, a.rxFinalImage)
+				}, a.mainWindow)
+				fd.SetFileName(defaultName)
+				fd.Show()
+			}),
+			fyne.NewMenuItemSeparator(),
+			fyne.NewMenuItem(receiveLabel, func() {
+				a.autoReceive = !a.autoReceive
+			}),
+			fyne.NewMenuItem(muteLabel, func() {
+				a.muteRxAudio = !a.muteRxAudio
+			}),
+			fyne.NewMenuItemSeparator(),
+			fyne.NewMenuItem("Adjust Image Slant...", func() {
+				dialog.ShowInformation("Slant Adjust", "DSP Slant correction slider will be implemented in Phase 2.", a.mainWindow)
+			}),
+		)
+		widget.ShowPopUpMenuAtPosition(menu, a.mainWindow.Canvas(), pe.AbsolutePosition)
+	})
+
+	return widget.NewCard("RX Display", "Auto-Receiver (Phase 2)", clickable)
 }
 
 func (a *AppUI) addGalleryItem(id string, filepath string) {
@@ -461,6 +606,7 @@ func (a *AppUI) setupShortcuts() {
 		}
 		nextIdx := (currIdx + 1) % len(positions)
 		a.textPosition = positions[nextIdx]
+
 		conf, _ := config.Load()
 		conf.TextPosition = a.textPosition
 		conf.Save()
@@ -497,6 +643,7 @@ func (a *AppUI) setupShortcuts() {
 		if a.textSize > 144 {
 			a.textSize = 144
 		}
+
 		conf, _ := config.Load()
 		conf.TextSize = a.textSize
 		conf.Save()
@@ -505,8 +652,10 @@ func (a *AppUI) setupShortcuts() {
 
 	ctrlPlus := &desktop.CustomShortcut{KeyName: fyne.KeyEqual, Modifier: fyne.KeyModifierShortcutDefault}
 	a.mainWindow.Canvas().AddShortcut(ctrlPlus, func(s fyne.Shortcut) { changeSize(2) })
+
 	ctrlPlusNumpad := &desktop.CustomShortcut{KeyName: fyne.KeyPlus, Modifier: fyne.KeyModifierShortcutDefault}
 	a.mainWindow.Canvas().AddShortcut(ctrlPlusNumpad, func(s fyne.Shortcut) { changeSize(2) })
+
 	ctrlMinus := &desktop.CustomShortcut{KeyName: fyne.KeyMinus, Modifier: fyne.KeyModifierShortcutDefault}
 	a.mainWindow.Canvas().AddShortcut(ctrlMinus, func(s fyne.Shortcut) { changeSize(-2) })
 
@@ -522,24 +671,34 @@ func (a *AppUI) showSettingsDialog() {
 
 	callsignEntry := widget.NewEntry()
 	callsignEntry.SetText(conf.Callsign)
+
 	locEntry := widget.NewEntry()
 	locEntry.SetText(conf.Location)
+
 	gridEntry := widget.NewEntry()
 	gridEntry.SetText(conf.Grid)
+
 	nameEntry := widget.NewEntry()
 	nameEntry.SetText(conf.Name)
+
 	msgEntry := widget.NewEntry()
 	msgEntry.SetText(conf.Message)
+
 	pwrEntry := widget.NewEntry()
 	pwrEntry.SetText(conf.Power)
+
 	rigEntry := widget.NewEntry()
 	rigEntry.SetText(conf.Rig)
+
 	antEntry := widget.NewEntry()
 	antEntry.SetText(conf.Antenna)
+
 	wxEntry := widget.NewEntry()
 	wxEntry.SetText(conf.Weather)
+
 	siteEntry := widget.NewEntry()
 	siteEntry.SetText(conf.Website)
+
 	emailEntry := widget.NewEntry()
 	emailEntry.SetText(conf.Email)
 
@@ -551,10 +710,18 @@ func (a *AppUI) showSettingsDialog() {
 
 	cwCheck := widget.NewCheck("Append CW ID after TX", nil)
 	cwCheck.SetChecked(a.cwIdEnabled)
+
 	cwFreqEntry := widget.NewEntry()
 	cwFreqEntry.SetText(fmt.Sprintf("%.0f", a.cwIdFreq))
+
 	cwWPMEntry := widget.NewEntry()
 	cwWPMEntry.SetText(fmt.Sprintf("%d", a.cwIdWPM))
+
+	// NEW: RX Device Selection
+	devices, _ := audio.GetInputDevices()
+	deviceOpts := append([]string{"Default"}, devices...)
+	rxDeviceSelect := widget.NewSelect(deviceOpts, nil)
+	rxDeviceSelect.SetSelected(a.rxDevice)
 
 	colorRect := canvas.NewRectangle(a.textColor)
 	colorRect.SetMinSize(fyne.NewSize(30, 30))
@@ -580,8 +747,10 @@ func (a *AppUI) showSettingsDialog() {
 
 	bgCheck := widget.NewCheck("Draw Dark Box Behind Text", nil)
 	bgCheck.SetChecked(a.textBgBox)
+
 	notifCheck := widget.NewCheck("Show System Notifications", nil)
 	notifCheck.SetChecked(a.showTxNotif)
+
 	logCheck := widget.NewCheck("Show System Log Panel", nil)
 	logCheck.SetChecked(a.showSystemLog)
 
@@ -602,6 +771,9 @@ func (a *AppUI) showSettingsDialog() {
 		widget.NewFormItem("Font Size", sizeEntry),
 		widget.NewFormItem("Font Color", colorBox),
 		widget.NewFormItem("Background Box", bgCheck),
+
+		widget.NewFormItem("---", widget.NewLabel("RECEIVER SETTINGS")),
+		widget.NewFormItem("Audio Input Device", rxDeviceSelect),
 
 		widget.NewFormItem("---", widget.NewLabel("MORSE CODE (CW) ID")),
 		widget.NewFormItem("Enable CW ID", cwCheck),
@@ -655,6 +827,13 @@ func (a *AppUI) showSettingsDialog() {
 			if wpm, err := strconv.Atoi(cwWPMEntry.Text); err == nil && wpm >= 5 && wpm <= 60 {
 				conf.CWIdWPM = wpm
 				a.cwIdWPM = wpm
+			}
+
+			// NEW: Save and restart RX if device changed
+			if a.rxDevice != rxDeviceSelect.Selected {
+				conf.RXDevice = rxDeviceSelect.Selected
+				a.rxDevice = rxDeviceSelect.Selected
+				a.initReceiver()
 			}
 
 			var s float64
@@ -896,6 +1075,10 @@ func (a *AppUI) Start() {
 	a.cwIdEnabled = conf.CWIdEnabled
 	a.cwIdFreq = conf.CWIdFreq
 	a.cwIdWPM = conf.CWIdWPM
+	a.rxDevice = conf.RXDevice
+	if a.rxDevice == "" {
+		a.rxDevice = "Default"
+	}
 
 	a.controller.SetVariable("STATION", conf.Callsign)
 	a.controller.SetVariable("LOCATION", conf.Location)
@@ -949,5 +1132,8 @@ func (a *AppUI) Start() {
 
 	a.mainWindow.SetContent(mainSplit)
 	a.mainWindow.Resize(fyne.NewSize(1200, 800))
+
+	a.initReceiver()
+
 	a.mainWindow.ShowAndRun()
 }
