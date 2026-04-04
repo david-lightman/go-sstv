@@ -1,39 +1,56 @@
-# Go-SSTV: Project Handover & Architecture Document
+# Go-SSTV: Project Handover
 
-## 1. Project Overview
-Go-SSTV is a cross-platform desktop application written in Go, designed for Ham radio operators to format, sequence, and eventually transmit/receive Slow-Scan Television (SSTV) images. 
+## Overview
+Go-SSTV is a cross-platform desktop SSTV application written in Go with a Fyne UI. The current codebase supports live TX composition, Martin 1 transmission, a working Martin 1 receive path, RX correction controls, and session-level TX/RX media management.
 
-The project is divided into two phases:
-*   **Phase 1 (Completed):** Image formatting, text overlay, variable templating, thumbnail gallery management, and transmission sequencing state-machine. (Audio modem is mocked).
-*   **Phase 2 (Future Focus):** Audio modulation/demodulation (Modem Interface) and OCR parsing of incoming RX images.
+## Current Release Target
+The current release target is `v0.2.0`.
 
-## 2. Current State (Tag: v1.0.0) - Phase 1 MVP Complete
-The application is fully functional as a WYSIWYG image formatter and transmission sequencer. 
+This is the first release that includes both TX and RX workflows in the operator UI. It is still an early release and should be treated as an operator build, not a finished production application.
 
-### Tech Stack & Architecture
-*   **Language/GUI:** Go 1.21+, Fyne (v2) toolkit.
-*   **Architecture:** Service-Oriented MVC with continuous real-time rendering (WYSIWYG).
-*   **Persistence:** All state is saved to `~/.gosstv/`. 
-    *   `config.json`: Stores Station Variables, Theme, Font Settings, and Gallery paths.
-    *   `templates.json`: Stores user-created message templates.
-    *   `reports.json`: Stores custom Signal Report options.
-    *   `gallery/`: A managed directory where imported images are copied for safety.
+## Architecture
 
-### Key Features Implemented
-*   **Drag & Drop Gallery:** Users can drop images onto the window. Images are copied to the managed folder, resized/letterboxed (BiLinear) to fit the SSTV mode (e.g., 320x256), and saved to config.
-*   **Live WYSIWYG Preview:** The backend `Rendering Engine` draws the exact, final composite image in real-time. Changes to text size, color, background boxes, and 9-point anchoring apply instantly.
-*   **Variable Parsing:** The `Workflow Controller` parses `$STATION`, `$LOCATION`, `$GRID`, `$NAME`, `$MSG`, `$PWR`, `$RIG`, `$ANTENNA`/`$STICK`, `$WX`, `$SITE`, `$EMAIL`, and `$RPT` dynamically into the text.
-*   **State Machine:** Pressing TRANSMIT (`Cmd+Enter`) disables inputs, displays the final image, and runs a 10-second background goroutine simulating modulation time, complete with OS notifications and an ABORT fallback.
-*   **Hotkeys:** Full keyboard navigation (`Cmd+Enter` to TX, `Cmd+P` to move text, `Cmd+B` to toggle background, `Cmd++/-` for font size, `Cmd+Backspace/D` to clear image).
+- Language and GUI: Go and Fyne v2.
+- UI layer: [internal/ui/app.go](internal/ui/app.go).
+- Workflow/controller layer: [internal/workflow/controller.go](internal/workflow/controller.go).
+- Modem logic: [internal/modem](internal/modem).
+- Audio capture and playback: [internal/audio](internal/audio).
+- Image rendering/composition: [internal/rendering](internal/rendering).
+- Persistence: user config under `$HOME/.gosstv/`, with built-in defaults embedded in code where appropriate.
 
-## 3. Next Steps: Phase 2 (Audio Modulation)
-The immediate next step is to replace the 10-second `time.After` sleep simulation inside `toggleTransmitState()` (in `internal/ui/app.go`) with an actual Audio Modem backend. 
+## Current Feature Set
 
-### Audio Implementation Requirements
-*   The first goal is to generate raw PCM audio data representing an SSTV signal from the `txFinalImage` object in memory.
-*   **Initial Mode:** Implement the mathematical model for **Martin 1** first to test the audio engine.
-*   **Playback:** Play that PCM audio over the OS default audio device.
-*   *Recommended libraries to evaluate:* `github.com/gordonklaus/portaudio` (requires CGO) or `github.com/ebitengine/oto/v3` (pure Go).
+- TX WYSIWYG image composition.
+- Variable-based message rendering.
+- Drag-and-drop TX gallery.
+- Martin 1 audio generation and playback.
+- RX auto-detect and decode lifecycle.
+- RX phase/skew correction controls.
+- RX gallery for completed receives in the current session.
+- Custom report text support, with built-in report defaults shipped in code and user overrides loaded from `$HOME/.gosstv/reports.json`.
+- Optional CW ID after transmission.
 
-**When resuming, the LLM should begin by proposing an architecture for the `ModemInterface` and the mathematical approach to converting pixel luminance to frequency tones for the Martin 1 specification.**
+## Persistence Model
+
+- `$HOME/.gosstv/config.json`: user settings and station metadata.
+- `$HOME/.gosstv/templates.json`: user templates.
+- `$HOME/.gosstv/reports.json`: user-added report entries only.
+- `$HOME/.gosstv/gallery/`: managed TX gallery images.
+
+Built-in defaults that should ship with the app should live in the repository and, where practical, be embedded into the binary. User files override or extend those defaults and should remain user-specific.
+
+## Known Boundaries
+
+- Martin 1 is the only complete TX/RX modem path right now.
+- Scottie 1 and Robot 36 are not yet complete modem implementations.
+- The UI is now operator-usable, but release polish, packaging, and cross-platform validation still need more work.
+
+## Next Work
+
+The most useful next steps are:
+
+1. Improve release packaging and cross-platform validation for macOS, Linux, and Windows.
+2. Expand report/template management UX so operators can explicitly manage presets instead of relying on implicit save points.
+3. Tighten RX DSP robustness, especially around signal loss, sync reacquisition, and mode detection.
+4. Add complete Scottie 1 and Robot 36 modem support.
 
