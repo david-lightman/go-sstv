@@ -28,6 +28,8 @@ type UserConfig struct {
 	CWIdFreq      float64           `json:"cw_id_freq"`
 	CWIdWPM       int               `json:"cw_id_wpm"`
 	RXDevice      string            `json:"rx_device"`
+	RXPhase       int               `json:"rx_phase"`
+	RXSkew        float64           `json:"rx_skew"`
 	GalleryImages map[string]string `json:"gallery_images"`
 }
 

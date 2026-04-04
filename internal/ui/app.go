@@ -8,10 +8,12 @@ import (
 	"image/png"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -110,7 +112,8 @@ type AppUI struct {
 	txBgImage     *canvas.Image
 	txFinalImage  image.Image
 	rxBgImage     *canvas.Image
-	rxFinalImage  *image.RGBA // CHANGED: Explicit RGBA pointer for in-place mutation
+	rxRawImage    *image.RGBA
+	rxFinalImage  *image.RGBA
 	rxOverlayText *canvas.Text
 
 	isTransmitting bool
@@ -145,8 +148,17 @@ type AppUI struct {
 	cwIdFreq    float64
 	cwIdWPM     int
 	rxDevice    string
+	rxPhase     int
+	rxSkew      float64
 
+	rxImageMu       sync.RWMutex
 	receiverSession atomic.Uint64
+}
+
+func newBlankRGBA(width, height int) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	draw.Draw(img, img.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
+	return img
 }
 
 func NewAppUI(controller *workflow.Controller) *AppUI {
@@ -156,15 +168,13 @@ func NewAppUI(controller *workflow.Controller) *AppUI {
 	mainMenu := fyne.NewMainMenu(fyne.NewMenu("File", fyne.NewMenuItem("Quit", func() { a.Quit() })))
 	w.SetMainMenu(mainMenu)
 
-	blankImg := image.NewRGBA(image.Rect(0, 0, 320, 256))
-	draw.Draw(blankImg, blankImg.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
+	blankImg := newBlankRGBA(320, 256)
 	bgImage := canvas.NewImageFromImage(blankImg)
 	bgImage.FillMode = canvas.ImageFillContain
 
 	// Setup RX Canvas
-	rxBlankImg := image.NewRGBA(image.Rect(0, 0, 320, 256))
-	draw.Draw(rxBlankImg, rxBlankImg.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
-	rxBgImage := canvas.NewImageFromImage(rxBlankImg)
+	rxDisplayImg := newBlankRGBA(320, 256)
+	rxBgImage := canvas.NewImageFromImage(rxDisplayImg)
 	rxBgImage.FillMode = canvas.ImageFillContain
 
 	ui := &AppUI{
@@ -173,7 +183,8 @@ func NewAppUI(controller *workflow.Controller) *AppUI {
 		mainWindow:         w,
 		txBgImage:          bgImage,
 		rxBgImage:          rxBgImage,
-		rxFinalImage:       rxBlankImg, // Store the permanent pointer
+		rxRawImage:         newBlankRGBA(320, 256),
+		rxFinalImage:       rxDisplayImg,
 		remoteStationEntry: widget.NewEntry(),
 		messageEditor:      widget.NewMultiLineEntry(),
 		galleryWrap:        container.NewHBox(),
@@ -222,6 +233,130 @@ func (a *AppUI) runOnUIAndWait(fn func()) {
 	fyne.DoAndWait(fn)
 }
 
+func wrapX(x, width int) int {
+	if width <= 0 {
+		return 0
+	}
+	x %= width
+	if x < 0 {
+		x += width
+	}
+	return x
+}
+
+func (a *AppUI) applyRxAdjustments() {
+	a.rxImageMu.Lock()
+	defer a.rxImageMu.Unlock()
+
+	if a.rxRawImage == nil || a.rxFinalImage == nil {
+		return
+	}
+
+	bounds := a.rxRawImage.Bounds()
+	width := bounds.Dx()
+	height := bounds.Dy()
+	if width == 0 || height == 0 {
+		return
+	}
+
+	for y := 0; y < height; y++ {
+		rowShift := a.rxPhase
+		if height > 1 {
+			rowShift += int(math.Round(a.rxSkew * float64(y) / float64(height-1)))
+		}
+
+		for x := 0; x < width; x++ {
+			srcX := wrapX(x-rowShift, width)
+			a.rxFinalImage.SetRGBA(x, y, a.rxRawImage.RGBAAt(srcX, y))
+		}
+	}
+}
+
+func (a *AppUI) refreshRxPreview() {
+	a.applyRxAdjustments()
+	a.rxBgImage.Refresh()
+}
+
+func (a *AppUI) clearRxImages() {
+	a.rxImageMu.Lock()
+	defer a.rxImageMu.Unlock()
+
+	if a.rxRawImage != nil {
+		draw.Draw(a.rxRawImage, a.rxRawImage.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
+	}
+	if a.rxFinalImage != nil {
+		draw.Draw(a.rxFinalImage, a.rxFinalImage.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
+	}
+}
+
+func (a *AppUI) saveRxAdjustmentConfig() {
+	conf, err := config.Load()
+	if err != nil {
+		log.Printf("Config load warning while saving RX adjustment: %v", err)
+	}
+	conf.RXPhase = a.rxPhase
+	conf.RXSkew = a.rxSkew
+	if err := conf.Save(); err != nil {
+		log.Printf("Failed to save RX adjustment config: %v", err)
+	}
+}
+
+func (a *AppUI) showRxAdjustmentDialog() {
+	originalPhase := a.rxPhase
+	originalSkew := a.rxSkew
+
+	phaseValue := widget.NewLabel("")
+	skewValue := widget.NewLabel("")
+
+	updatePreview := func() {
+		phaseValue.SetText(fmt.Sprintf("%d px", a.rxPhase))
+		skewValue.SetText(fmt.Sprintf("%.0f px", a.rxSkew))
+		a.refreshRxPreview()
+	}
+
+	phaseSlider := widget.NewSlider(-160, 160)
+	phaseSlider.Step = 1
+	phaseSlider.SetValue(float64(a.rxPhase))
+	phaseSlider.OnChanged = func(v float64) {
+		a.rxPhase = int(math.Round(v))
+		updatePreview()
+	}
+
+	skewSlider := widget.NewSlider(-160, 160)
+	skewSlider.Step = 1
+	skewSlider.SetValue(a.rxSkew)
+	skewSlider.OnChanged = func(v float64) {
+		a.rxSkew = math.Round(v)
+		updatePreview()
+	}
+
+	resetBtn := widget.NewButton("Reset", func() {
+		phaseSlider.SetValue(0)
+		skewSlider.SetValue(0)
+	})
+
+	content := container.NewVBox(
+		widget.NewLabel("Phase shifts every RX line equally. Skew adds a gradual line-by-line drift from top to bottom."),
+		widget.NewLabel("Phase"),
+		container.NewBorder(nil, nil, nil, phaseValue, phaseSlider),
+		widget.NewLabel("Skew"),
+		container.NewBorder(nil, nil, nil, skewValue, skewSlider),
+		resetBtn,
+	)
+
+	updatePreview()
+
+	dialog.ShowCustomConfirm("RX Image Adjustment", "Save", "Cancel", content, func(save bool) {
+		if !save {
+			a.rxPhase = originalPhase
+			a.rxSkew = originalSkew
+			a.refreshRxPreview()
+			return
+		}
+		a.saveRxAdjustmentConfig()
+	}, a.mainWindow)
+}
+
 func (a *AppUI) initReceiver() {
 	sessionID := a.receiverSession.Add(1)
 
@@ -257,13 +392,15 @@ func (a *AppUI) initReceiver() {
 	demod := modem.NewDemodulator(48000.0)
 	// IMPORTANT: Pass our permanent UI buffer to the demodulator.
 	// This prevents Fyne from destroying/recreating OpenGL textures!
-	demod.OutputImage = a.rxFinalImage
+	demod.OutputImage = a.rxRawImage
+	demod.ImageMu = &a.rxImageMu
 
 	demod.OnStart = func() {
 		if a.receiverSession.Load() != sessionID {
 			return
 		}
 		a.runOnUI(func() {
+			a.clearRxImages()
 			a.rxOverlayText.Color = color.Transparent
 			a.rxOverlayText.Refresh()
 			a.rxBgImage.Refresh()
@@ -275,7 +412,7 @@ func (a *AppUI) initReceiver() {
 			return
 		}
 		a.runOnUI(func() {
-			a.rxBgImage.Refresh()
+			a.refreshRxPreview()
 		})
 	}
 
@@ -380,7 +517,7 @@ func (a *AppUI) buildRxDisplay() fyne.CanvasObject {
 
 		menu := fyne.NewMenu("",
 			fyne.NewMenuItem("Clear RX Display", func() {
-				draw.Draw(a.rxFinalImage, a.rxFinalImage.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
+				a.clearRxImages()
 				a.rxBgImage.Refresh()
 				a.rxOverlayText.Color = color.Gray{Y: 150} // Bring text back
 				a.rxOverlayText.Refresh()
@@ -406,8 +543,8 @@ func (a *AppUI) buildRxDisplay() fyne.CanvasObject {
 				a.muteRxAudio = !a.muteRxAudio
 			}),
 			fyne.NewMenuItemSeparator(),
-			fyne.NewMenuItem("Adjust Image Slant...", func() {
-				dialog.ShowInformation("Slant Adjust", "DSP Slant correction slider will be implemented in Phase 2.", a.mainWindow)
+			fyne.NewMenuItem("Adjust RX Image...", func() {
+				a.showRxAdjustmentDialog()
 			}),
 		)
 		widget.ShowPopUpMenuAtPosition(menu, a.mainWindow.Canvas(), pe.AbsolutePosition)
@@ -1076,6 +1213,8 @@ func (a *AppUI) Start() {
 	a.cwIdFreq = conf.CWIdFreq
 	a.cwIdWPM = conf.CWIdWPM
 	a.rxDevice = conf.RXDevice
+	a.rxPhase = conf.RXPhase
+	a.rxSkew = conf.RXSkew
 	if a.rxDevice == "" {
 		a.rxDevice = "Default"
 	}

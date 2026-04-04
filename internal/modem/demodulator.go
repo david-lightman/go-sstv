@@ -5,6 +5,7 @@ import (
 	"image/color"
 	"image/draw"
 	"log"
+	"sync"
 )
 
 type RxState int
@@ -19,6 +20,7 @@ type Demodulator struct {
 	State       RxState
 	SampleRate  float64
 	OutputImage *image.RGBA
+	ImageMu     *sync.RWMutex
 	CurrentY    int
 
 	buffer      []int16
@@ -34,6 +36,18 @@ func NewDemodulator(sampleRate float64) *Demodulator {
 	return &Demodulator{
 		State:      StateIdle,
 		SampleRate: sampleRate,
+	}
+}
+
+func (d *Demodulator) lockImage() {
+	if d.ImageMu != nil {
+		d.ImageMu.Lock()
+	}
+}
+
+func (d *Demodulator) unlockImage() {
+	if d.ImageMu != nil {
+		d.ImageMu.Unlock()
 	}
 }
 
@@ -78,7 +92,9 @@ func (d *Demodulator) ProcessSamples(chunk []int16) {
 
 					// Safely clear the permanent canvas buffer
 					if d.OutputImage != nil {
+						d.lockImage()
 						draw.Draw(d.OutputImage, d.OutputImage.Bounds(), &image.Uniform{color.Black}, image.Point{}, draw.Src)
+						d.unlockImage()
 					}
 
 					d.CurrentY = 0
@@ -171,6 +187,11 @@ func (d *Demodulator) decodeLine(lineData []int16) {
 	}
 
 	for x := 0; x < 320; x++ {
+		if d.OutputImage != nil && x == 0 {
+			d.lockImage()
+			defer d.unlockImage()
+		}
+
 		// Martin 1 Order: Green -> Blue -> Red
 		gCenter := porchSamples + float64(x)*pixelSamples + (pixelSamples / 2)
 		gFreq := getFreq(gCenter)
